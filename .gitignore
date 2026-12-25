@@ -1,0 +1,21 @@
+# Build outputs
+_build/
+_build*/
+*.vo
+*.vok
+*.vos
+*.glob
+*.aux
+.Makefile.rocq.d
+Makefile.rocq
+Makefile.rocq.conf
+.lia.cache
+.nia.cache
+node_modules/
+__pycache__/
+*.pyc
+.ol-cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+dist/

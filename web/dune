@@ -1,0 +1,60 @@
+(executable
+ (name olweb)
+ (optional)
+ (modules olweb)
+ (modes js)
+ (libraries olart oc_core olcrypto zarith js_of_ocaml zarith_stubs_js digestif.ocaml)
+ ; always minified, without debug info or source maps (the dev profile's
+ ; defaults make ol.js 13 times larger); unused core functions are dropped
+ (js_of_ocaml
+  (compilation_mode whole_program)
+  (sourcemap no)
+  (flags (--opt 3))))
+
+; olserve.js: the verified core as a server, for hosts other than ol run
+; (the Durable Object of runtime/cloudflare)
+(executable
+ (name olserve)
+ (optional)
+ (modules olserve)
+ (modes js)
+ (libraries olart oc_core olcrypto zarith js_of_ocaml zarith_stubs_js digestif.ocaml)
+ (js_of_ocaml
+  (compilation_mode whole_program)
+  (sourcemap no)
+  (flags (--opt 3))))
+
+; the page renderer for client programs that draw with node facts, built next to ol.js
+(rule
+ (copy ol-dom.js ol_dom.js))
+
+; ol.js compressed once, at build time, for browsers that accept gzip
+(rule
+ (enabled_if (and (<> %{env:OL_NO_WEB=0} 1) (<> %{system} mingw64) (<> %{system} mingw) (<> %{system} win64) (<> %{system} win32)))
+ (targets olweb.bc.js.gz)
+ (deps olweb.bc.js)
+ (action
+  (with-stdout-to
+   %{targets}
+   (run gzip -9 -n -c %{deps}))))
+
+(install
+ (section share)
+ (package outcome-lang)
+ (files
+  (ol_dom.js as web/ol_dom.js)))
+
+(install
+ (enabled_if (<> %{env:OL_NO_WEB=0} 1))
+ (section share)
+ (package outcome-lang)
+ (files
+  (olweb.bc.js as web/olweb.bc.js)
+  (olserve.bc.js as web/olserve.bc.js)))
+
+(install
+ (enabled_if (and (<> %{env:OL_NO_WEB=0} 1) (<> %{system} mingw64) (<> %{system} mingw) (<> %{system} win64) (<> %{system} win32)))
+ (section share)
+ (package outcome-lang)
+ (files
+  (olweb.bc.js.gz as web/olweb.bc.js.gz)))
