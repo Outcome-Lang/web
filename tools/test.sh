@@ -29,7 +29,7 @@ if [ "$what" != run ]; then
 fi
 
 if [ "$what" != build ]; then
-  node --test tests/*.test.mjs tests/*.test.cjs
+  node --test tests/*.test.mjs tests/*.test.cjs tests/worker/*.test.mjs
   node tests/worker/access.mjs dist/test/workers/casefile
   node tests/worker/net_stream.mjs dist/test/workers/stream
 fi

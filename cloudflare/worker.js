@@ -10,6 +10,8 @@
 //   With `--instances`, there is one object per instance: /i/NAME/... goes
 //   to the object NAME, which sees the path after the prefix and the header
 //   x-ol-instance: NAME. Without it, one object ("main") serves everything.
+//   Anyone who may reach the app makes an instance by asking for a new name:
+//   there are at most OL_MAX_INSTANCES (a variable; 10000 if unset).
 // - The Worker serves the static files (ol.js, ol-dom.js, the compiled
 //   client, widgets) itself, with ETags, and passes everything else to the
 //   object. It also checks Cloudflare Access (when ACCESS_TEAM_DOMAIN and
@@ -17,7 +19,9 @@
 //   the header x-ol-user, which no client can set itself.
 // - A cron trigger (every minute) delivers clock ticks, for programs that
 //   declare clock(rid): a deadline is met within a minute, not a second.
-//   With instances, an index object remembers which instances exist.
+//   With instances, an index object remembers which exist (each tells it
+//   once, before it first starts), and the cron reaches OL_CLOCK_BATCH of
+//   them (a variable; 400 if unset) each minute, in turn.
 // - [to net] requests are made with fetch(), from the contract alone;
 //   secrets are the Worker's secrets (wrangler secret put NAME). A streamed
 //   reply (reply stream sse / lines) is read one piece at a time: each
@@ -47,6 +51,8 @@ const OLServer = olserve.OLServer || olserve.default?.OLServer || globalThis.OLS
 
 const INDEX = "__index";
 const instanceOf = (env, name) => env.OL.get(env.OL.idFromName(name));
+// a variable of the deployment that is a whole number, or what it is when unset
+const intVar = (v, unset) => (/^[0-9]{1,9}$/.test(String(v ?? "")) && Number(v) > 0 ? Number(v) : unset);
 
 // ---------- the Worker: static files, Access, routing to an object ----------
 
@@ -83,7 +89,6 @@ export default {
     const target = new URL(request.url);
     target.pathname = path;
     const req = new Request(target.toString(), { method: request.method, headers, body: request.body, redirect: "manual" });
-    if (config.instances && config.clock) await instanceOf(env, INDEX).fetch("https://ol.internal/__ol/register?name=" + encodeURIComponent(name), { method: "POST" });
     return instanceOf(env, name).fetch(req);
   },
   async scheduled(event, env, ctx) {
@@ -91,10 +96,27 @@ export default {
       ctx.waitUntil(instanceOf(env, "main").fetch("https://ol.internal/__ol/clock", { method: "POST" }));
       return;
     }
+    // some of the instances each minute, in turn, since an invocation may only
+    // make so many requests; a few at a time; and one that fails does not
+    // stop the others
     ctx.waitUntil((async () => {
-      const r = await instanceOf(env, INDEX).fetch("https://ol.internal/__ol/instances");
-      const names = await r.json();
-      await Promise.all(names.map((n) => instanceOf(env, n).fetch("https://ol.internal/__ol/clock", { method: "POST" })));
+      const batch = intVar(env.OL_CLOCK_BATCH, 400);
+      const { names, total } = await (await instanceOf(env, INDEX).fetch("https://ol.internal/__ol/next?limit=" + batch, { method: "POST" })).json();
+      if (total > names.length) console.log(`ol: ${total} instances; the clock reaches ${names.length} of them each minute, in turn`);
+      let at = 0, failed = 0;
+      const some = async () => {
+        while (at < names.length) {
+          const n = names[at++];
+          try {
+            const r = await instanceOf(env, n).fetch("https://ol.internal/__ol/clock", { method: "POST", headers: { "x-ol-instance": n } });
+            if (!r.ok) failed++;
+          } catch (e) {
+            failed++;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: 16 }, some));
+      if (failed) console.log(`ol: the clock did not reach ${failed} instance(s)`);
     })());
   },
 };
@@ -353,25 +375,32 @@ export class OLProgram {
     this.replies = new Map(); // with config.cacheGets: GET target -> reply, until the state changes
     this.pending = new Map(); // rid of a request being answered -> its tick's port facts (blob_send)
     this.streams = new Map(); // an open streamed reply: its request's message -> { stopped, abort }
-    this.name = null; // the instance's name, once a request told it
-    this.started = false;
-    ctx.blockConcurrencyWhile(async () => this.start());
+    this.name = null; // the instance's name: every request says it
+    this.registered = false; // whether the index object knows of this instance
+    this.started = false; // the first request starts the program: until then an object may be the index's, or refused
   }
 
-  // The index object (with instances): the names of the instances that
-  // exist, for the cron clock.
-  isIndex() {
-    return this.indexMode;
+  // What is kept under k. (An object that has stored nothing costs nothing:
+  // looking makes no table.)
+  meta(k) {
+    if (!this.hasMeta) {
+      this.hasMeta = [...this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ol_meta'")].length > 0;
+      if (!this.hasMeta) return undefined;
+    }
+    return [...this.sql.exec("SELECT v FROM ol_meta WHERE k = ?", k)][0]?.v;
+  }
+
+  setMeta(k, v) {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS ol_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    this.sql.exec("INSERT OR REPLACE INTO ol_meta (k, v) VALUES (?, ?)", k, v);
   }
 
   start() {
-    this.indexMode = false;
-    this.sql.exec("CREATE TABLE IF NOT EXISTS ol_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
-    const meta = (k) => [...this.sql.exec("SELECT v FROM ol_meta WHERE k = ?", k)][0]?.v;
-    if (meta("index") === "1") { this.indexMode = true; return; }
+    const meta = (k) => this.meta(k);
     const ol = (this.ol = OLServer.load(SERVER));
     this.nets = JSON.parse(ol.nets());
     this.portRels = JSON.parse(ol.ports()); // port name -> {out: [...], in: [...]}
+    this.sql.exec("CREATE TABLE IF NOT EXISTS ol_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS ol_facts (f TEXT PRIMARY KEY)");
     const decls = ol.stateRelations();
     const schema = JSON.stringify(decls);
@@ -440,12 +469,20 @@ export class OLProgram {
 
   async fetch(request) {
     const url = new URL(request.url);
-    if (this.isIndex()) return this.index(request, url);
-    if (url.pathname === "/__ol/clock") {
+    const clock = url.pathname === "/__ol/clock";
+    // the index object's requests come from the Worker's cron and from the
+    // instances, under a name no visitor can use; it never starts the program
+    if (url.pathname.startsWith("/__ol/") && !clock) return this.index(url);
+    this.name = config.instances ? request.headers.get("x-ol-instance") : "main";
+    if (config.instances && !this.registered) {
+      const refused = await this.register();
+      if (refused) return refused;
+    }
+    if (!this.started) this.start();
+    if (clock) {
       if (this.ol.declared("clock")) this.apply(this.ol.clock(Date.now()), "clock");
       return new Response("ok\n");
     }
-    this.name = request.headers.get("x-ol-instance") || "main";
     if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket") return this.socket(request, url);
     if (url.pathname === "/__blob" || url.pathname.startsWith("/__blob/")) return this.blobUpload(request, url);
     const target = url.pathname + url.search;
@@ -548,15 +585,48 @@ export class OLProgram {
 
   // ---------- the index object: which instances exist ----------
 
-  index(request, url) {
+  // An instance tells the index object that it exists, once. A new one past
+  // the bound is refused, and stores nothing; one that has a state never is
+  // (if the index cannot be asked, it asks again with its next request).
+  async register() {
+    if (this.meta("registered") !== "1") {
+      const exists = this.meta("schema") !== undefined;
+      let answer;
+      try {
+        answer = (await instanceOf(this.env, INDEX).fetch(
+          "https://ol.internal/__ol/register?name=" + encodeURIComponent(this.name) + (exists ? "&exists=1" : ""), { method: "POST" })).status;
+      } catch (e) {
+        answer = String(e && e.message || e);
+      }
+      if (answer !== 200) {
+        console.log(`ol: ${this.name} is not in the index of instances: ${answer === 429 ? "there are as many as there may be (OL_MAX_INSTANCES)" : answer}`);
+        return exists ? null : new Response(answer === 429 ? "there are too many instances of this app\n" : "try again\n", { status: 503 });
+      }
+      this.setMeta("registered", "1");
+    }
+    this.registered = true;
+    return null;
+  }
+
+  index(url) {
+    this.sql.exec("CREATE TABLE IF NOT EXISTS ol_instances (name TEXT PRIMARY KEY)");
+    const count = () => Number([...this.sql.exec("SELECT COUNT(*) AS n FROM ol_instances")][0].n);
+    const names = (q, ...a) => [...this.sql.exec("SELECT name FROM ol_instances " + q, ...a)].map((r) => r.name);
     if (url.pathname === "/__ol/register") {
-      this.sql.exec("CREATE TABLE IF NOT EXISTS ol_instances (name TEXT PRIMARY KEY)");
-      this.sql.exec("INSERT OR IGNORE INTO ol_instances (name) VALUES (?)", url.searchParams.get("name"));
+      const name = url.searchParams.get("name");
+      if (url.searchParams.get("exists") !== "1" && !names("WHERE name = ?", name).length && count() >= intVar(this.env.OL_MAX_INSTANCES, 10000))
+        return new Response("too many instances\n", { status: 429 });
+      this.sql.exec("INSERT OR IGNORE INTO ol_instances (name) VALUES (?)", name);
       return new Response("ok\n");
     }
-    if (url.pathname === "/__ol/instances") {
-      this.sql.exec("CREATE TABLE IF NOT EXISTS ol_instances (name TEXT PRIMARY KEY)");
-      return Response.json([...this.sql.exec("SELECT name FROM ol_instances")].map((r) => r.name));
+    if (url.pathname === "/__ol/next") {
+      // the next names for the clock, in order, from where the last ones ended
+      // and around: each gets its turn, however many there are
+      const limit = intVar(url.searchParams.get("limit"), 400), after = this.meta("cursor") ?? "";
+      const next = names("WHERE name > ? ORDER BY name LIMIT ?", after, limit);
+      if (next.length < limit) next.push(...names("WHERE name <= ? ORDER BY name LIMIT ?", after, limit - next.length));
+      if (next.length) this.setMeta("cursor", next[next.length - 1]);
+      return Response.json({ names: next, total: count() });
     }
     return new Response("not found\n", { status: 404 });
   }
@@ -564,7 +634,7 @@ export class OLProgram {
   // ---------- the blobs port: files in R2, outside the state ----------
 
   blobKey(id) {
-    return `${this.name || "main"}/${id}`;
+    return `${this.name}/${id}`;
   }
 
   // PUT /__blob?name=FILENAME with the file as the body, or a POST of a form
@@ -755,7 +825,7 @@ export class OLProgram {
         const binding = host.slice(0, -".internal".length).toUpperCase().replace(/-/g, "_");
         const ns = this.env[binding];
         if (!ns || typeof ns.idFromName !== "function") throw new Error(`no binding ${binding} for ${host} (wrangler.toml)`);
-        const stub = ns.get(ns.idFromName(this.name || "main"));
+        const stub = ns.get(ns.idFromName(this.name));
         send = (u, init) => stub.fetch(u, init);
       }
       // no redirects: a request (and its secret) only ever goes to the contract's URL

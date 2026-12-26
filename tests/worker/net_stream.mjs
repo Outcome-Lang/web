@@ -14,6 +14,7 @@
 
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { storage } from "./harness.mjs";
 
 const dir = process.argv[2];
 if (!dir) { console.error("usage: node net_stream.mjs DEPLOY_DIR"); process.exit(2); }
@@ -24,25 +25,6 @@ const check = (what, ok, detail = "") => {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || !detail ? "" : ": " + detail}`);
   if (!ok) failed = true;
 };
-
-// a Durable Object's storage, as far as the object uses it
-function storage() {
-  const meta = new Map(), facts = new Set();
-  const sql = {
-    exec(q, ...a) {
-      if (q.startsWith("CREATE")) return [];
-      if (q.startsWith("SELECT v FROM ol_meta")) return meta.has(a[0]) ? [{ v: meta.get(a[0]) }] : [];
-      if (q.startsWith("SELECT f FROM ol_facts")) return [...facts].map((f) => ({ f }));
-      if (q.startsWith("INSERT OR IGNORE INTO ol_facts")) { facts.add(a[0]); return []; }
-      if (q.startsWith("DELETE FROM ol_facts")) { facts.delete(a[0]); return []; }
-      if (q.includes("('schema', ?), ('last_rid', '0')")) { meta.set("schema", a[0]); meta.set("last_rid", "0"); return []; }
-      if (q.includes("('schema', ?)")) { meta.set("schema", a[0]); return []; }
-      if (q.includes("('last_rid', ?)")) { meta.set("last_rid", a[0]); return []; }
-      throw new Error("unexpected SQL: " + q);
-    },
-  };
-  return { sql, transactionSync: (f) => f() };
-}
 
 const waiting = [];
 const ctx = { storage: storage(), blockConcurrencyWhile: (f) => f(), waitUntil: (p) => waiting.push(p) };
