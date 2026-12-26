@@ -11,14 +11,14 @@ Fixes go to the latest commit of `main` only. A deployed Worker has the version 
 ## What the Worker holds
 
 - With Cloudflare Access on (`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`), nothing is served, static files included, before the sign-in is checked. A program learns who is asking from `x-ol-user`, which no client can set, and never sees the sign-in itself.
-- A page of another site cannot send a request that changes something, nor open a WebSocket.
-- A `to net` request goes only where its contract says. Its secrets go over https only, or to a binding of the Worker, and are covered in what the reply repeats of them.
+- A page of another site cannot send a request other than GET, HEAD and OPTIONS, nor open a WebSocket. A program that changes something when it is asked with GET is not protected by this.
+- A `to net` request goes only where its contract says. Its secrets go over https only, or to a binding of the Worker or the same machine, and are covered in what the reply repeats of them.
 - A tick whose change cannot be stored did not happen: nothing it sends goes out.
 - Requests, uploads, messages and replies have size limits, and each `to net` request a deadline.
 
 ## What the page renderer holds
 
-`ol-dom.js` drops script-like elements, event-handler attributes, and every URL that is not http(s), mailto or a path. In a native host's window, no link or form takes the window to another page.
+`ol-dom.js` drops script-like elements, event-handler attributes, and every URL that is not http(s), mailto or a path (but for a picture an `<img>` holds itself, as a `data:` URL). In a native host's window, no link or form takes the window to another page.
 
 ## What they do not
 
