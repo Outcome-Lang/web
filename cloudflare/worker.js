@@ -15,8 +15,9 @@
 // - The Worker serves the static files (ol.js, ol-dom.js, the compiled
 //   client, widgets) itself, with ETags, and passes everything else to the
 //   object. It also checks Cloudflare Access (when ACCESS_TEAM_DOMAIN and
-//   ACCESS_AUD are set): the signed-in user's email reaches the program as
-//   the header x-ol-user, which no client can set itself.
+//   ACCESS_AUD are set), before it serves anything: the signed-in user's
+//   email reaches the program as the header x-ol-user, which no client can
+//   set itself. The assertion does not: it signs in whoever has it.
 // - A cron trigger (every minute) delivers clock ticks, for programs that
 //   declare clock(rid): a deadline is met within a minute, not a second.
 //   With instances, an index object remembers which exist (each tells it
@@ -69,22 +70,23 @@ export default {
       if (name === INDEX) return new Response("not found\n", { status: 404 });
     }
     if (path.startsWith("/__ol/")) return new Response("not found\n", { status: 404 });
+    // who is asking: Cloudflare Access's assertion, checked here, before
+    // anything is served; the program sees the email as x-ol-user and nothing else
+    const who = await accessUser(request, env);
+    if (who === null) return new Response("forbidden (no valid Cloudflare Access assertion)\n", { status: 403 });
     const f = files[path];
     const isWs = (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
     if (f && request.method === "GET" && !isWs) {
       const [ctype, body, etag] = f;
-      const headers = { "Content-Type": ctype, ETag: etag, "Cache-Control": "public, max-age=60, must-revalidate" };
+      const headers = { "Content-Type": ctype, ETag: etag, "Cache-Control": (who.until ? "private" : "public") + ", max-age=60, must-revalidate" };
       if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
       return new Response(body, { headers });
     }
-    // who is asking: Cloudflare Access's assertion, checked here; the
-    // program sees the email as x-ol-user and nothing else
-    const user = await accessUser(request, env);
-    if (user === null) return new Response("forbidden (no valid Cloudflare Access assertion)\n", { status: 403 });
     const headers = new Headers(request.headers);
-    headers.delete("x-ol-user");
-    headers.delete("x-ol-instance");
-    if (user) headers.set("x-ol-user", user);
+    for (const h of ["x-ol-user", "x-ol-instance", "x-ol-until"]) headers.delete(h);
+    withoutAccess(headers);
+    if (who.user) headers.set("x-ol-user", who.user);
+    if (who.until) headers.set("x-ol-until", String(who.until)); // for the object: when a connection ends
     if (config.instances) headers.set("x-ol-instance", name);
     const target = new URL(request.url);
     target.pathname = path;
@@ -123,16 +125,32 @@ export default {
 
 // ---------- Cloudflare Access: the user's email, from the signed assertion ----------
 
-let jwks = { at: 0, lastFetch: 0, keys: new Map() };
-const JWKS_REFRESH_COOLDOWN_MS = 30_000;
+// the team's keys, since when, and when asking for them last failed
+let jwks = { at: 0, keys: new Map(), failed: 0 };
+const KEYS_FRESH = 3600_000; // asked for again after an hour,
+const KEYS_UNKNOWN = 30_000; // or for a key that is not among them (anyone can send a token that names one)
+const KEYS_RETRY = 5_000; // but not at once after a failure,
+const KEYS_LAST = 24 * 3600_000; // for which the known ones go on, a day at most
 
+// Without the credentials of Cloudflare Access: whoever has one is signed in.
+function withoutAccess(headers) {
+  for (const h of [...headers.keys()]) if (h.startsWith("cf-access-")) headers.delete(h);
+  const cookies = headers.get("Cookie");
+  if (cookies === null) return;
+  const rest = cookies.split(";").filter((c) => !/^\s*CF_(Authorization|AppSession|Binding)/i.test(c)).join(";").trim();
+  if (rest) headers.set("Cookie", rest);
+  else headers.delete("Cookie");
+}
+
+// { user, until }: the email, and when the assertion expires (in seconds; 0
+// without Access). null: there is no valid one.
 async function accessUser(request, env) {
   const team = env.ACCESS_TEAM_DOMAIN, aud = env.ACCESS_AUD;
   // Fail closed if Access is only partially configured (prevents misconfiguration bypass).
   if ((team && !aud) || (!team && aud)) return null;
   // Access not configured (wrangler dev): anonymous, or OL_DEV_USER (a var for
   // local development only: never set it on a deployed Worker)
-  if (!team && !aud) return env.OL_DEV_USER || "";
+  if (!team && !aud) return { user: env.OL_DEV_USER || "", until: 0 };
   const token = request.headers.get("Cf-Access-Jwt-Assertion") || cookie(request, "CF_Authorization");
   if (!token) return null;
   try {
@@ -147,7 +165,7 @@ async function accessUser(request, env) {
     const ok = await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, key, b64urlBytes(s), new TextEncoder().encode(h + "." + p));
     if (!ok) return null;
     const email = payload.email || payload.common_name || payload.sub;
-    return typeof email === "string" && email !== "" ? email : null;
+    return typeof email === "string" && email !== "" ? { user: email, until: payload.exp } : null;
   } catch (e) {
     return null;
   }
@@ -155,20 +173,23 @@ async function accessUser(request, env) {
 
 async function accessKey(team, kid) {
   const now = Date.now();
-  const expired = jwks.at === 0 || now - jwks.at > 3600_000;
-  const missingCanRefresh = !jwks.keys.has(kid) && (jwks.lastFetch === 0 || now - jwks.lastFetch > JWKS_REFRESH_COOLDOWN_MS);
-  if (expired || missingCanRefresh) {
-    jwks.lastFetch = now;
-    const r = await fetch(`https://${team}/cdn-cgi/access/certs`);
-    if (!r.ok) return null;
-    const { keys } = await r.json();
-    const m = new Map();
-    for (const k of keys) {
-      m.set(k.kid, await crypto.subtle.importKey("jwk", k, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]));
+  if (now - jwks.at > (jwks.keys.has(kid) ? KEYS_FRESH : KEYS_UNKNOWN) && now - jwks.failed > KEYS_RETRY) {
+    try {
+      const r = await fetch(`https://${team}/cdn-cgi/access/certs`);
+      if (!r.ok) throw new Error("status " + r.status);
+      const m = new Map();
+      for (const k of (await r.json()).keys) {
+        try {
+          m.set(k.kid, await crypto.subtle.importKey("jwk", k, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]));
+        } catch (e) { /* a key of another kind: the others still count */ }
+      }
+      jwks = { at: now, keys: m, failed: 0 };
+    } catch (e) {
+      jwks.failed = now;
+      console.log(`ol: the keys of ${team} could not be had: ${String(e && e.message || e)}`);
     }
-    jwks = { at: now, lastFetch: now, keys: m };
   }
-  return jwks.keys.get(kid) || null;
+  return (now - jwks.at < KEYS_LAST && jwks.keys.get(kid)) || null;
 }
 
 const b64urlBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
@@ -497,7 +518,7 @@ export class OLProgram {
       if (utf8.encode(raw).length > MAX_BODY) return new Response("the request body is too large\n", { status: 413 });
       body = raw;
     }
-    const headers = [...request.headers].filter(([k]) => k !== "upgrade");
+    const headers = [...request.headers].filter(([k]) => k !== "upgrade" && k !== "x-ol-until");
     const r = this.apply(
       this.ol.http(Date.now(), request.method, target, request.headers.get("Content-Type") || "", body, headers, randomHex()),
       `${request.method} ${target}`);
@@ -571,7 +592,15 @@ export class OLProgram {
         console.error(`ws #${conn} message error:`, err);
       }
     });
+    // it lasts as long as the sign-in it was opened with; the page asks for
+    // another at once, and gets it if the user is still signed in
+    const until = Number(request.headers.get("x-ol-until")) * 1000;
+    const expiry = until ? setTimeout(() => {
+      try { server.close(1008, "sign in again"); } catch (e) { /* already closed */ }
+      closed();
+    }, Math.min(Math.max(until - Date.now(), 0), 2 ** 31 - 1)) : undefined;
     const closed = () => {
+      clearTimeout(expiry);
       if (!this.sockets.has(conn)) return;
       this.sockets.delete(conn);
       // answer the client's close frame, or its socket waits for one

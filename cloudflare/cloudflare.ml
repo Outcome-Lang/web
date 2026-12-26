@@ -108,11 +108,14 @@ let build ~file ~out ~cache_gets ~instances ~static (p : Elab.program) (client :
     | ".gif" -> "image/gif" | ".webp" -> "image/webp" | ".ico" -> "image/x-icon" | ".woff2" -> "font/woff2" | ".woff" -> "font/woff"
     | ".txt" | ".md" -> "text/plain; charset=utf-8" | _ -> "application/octet-stream"
   in
+  (* names that begin with a dot are what other programs keep there (.env, .git),
+     not what a site shows; but a site's /.well-known is *)
   let rec walk dir prefix =
     List.concat_map
       (fun name ->
         let path = Filename.concat dir name in
-        if Sys.is_directory path then walk path (prefix ^ "/" ^ name)
+        if name.[0] = '.' && not (prefix = "" && name = ".well-known") then (Printf.printf "  left out: %s\n" path; [])
+        else if Sys.is_directory path then walk path (prefix ^ "/" ^ name)
         else [ asset (prefix ^ "/" ^ name) (content_type name) (read path) ])
       (List.sort compare (Array.to_list (Sys.readdir dir)))
   in

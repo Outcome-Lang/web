@@ -26,7 +26,7 @@ class Socket {
   addEventListener(type, f) { (this.listeners[type] ||= []).push(f); }
   emit(type, e = {}) { for (const f of this.listeners[type] || []) f(e); }
   send(text) { this.sent.push(text); }
-  close(code, reason) { this.closedWith = [code, reason]; }
+  close(code, reason) { this.closedWith ||= [code, reason]; } // (a second close does nothing)
 }
 // the Response of an upgrade has the client's end; .peer is the object's
 globalThis.WebSocketPair = class {

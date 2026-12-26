@@ -3,3 +3,4 @@ casefile examples/casefile/casefile.ol --instances
 todo examples/todo_live/todo_live.ol
 stream outcome-lang/examples/egress/stream.ol
 inst tests/worker/programs/inst.ol --instances
+site tests/worker/programs/site.ol --static tests/worker/static
