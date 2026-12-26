@@ -6,4 +6,4 @@
 # tools/test.sh, and commit the two together. A commit has to be pushed to the
 # repository before CI can fetch it.
 repository=https://github.com/the-rooster/outcome-lang.git
-commit=6b1cf9420a7e6bfbe7d913fc5faa98a8de18b5e9
+commit=d47ea814f6d3fc045ac34b280c8642010985646c
