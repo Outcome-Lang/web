@@ -22,6 +22,7 @@
      ol.open(now)                            // a connection opens -> result, with .conn
      ol.message(now, conn, text), ol.close(now, conn)
      ol.clock(now), ol.boot(now), ol.extern(now, text)
+     ol.rollback()                           // the last event's state change could not be stored: it did not happen
      ol.declared(name), ol.nets(), ol.ports(), ol.report(), ol.lastRid(), ol.stateRelations()
 
    A result is { ok, error, rid, sends: [[conn, text]], ports: [[port, name, text]],
@@ -82,6 +83,7 @@ let make (a : Olart.server) =
   let state_keys = List.filter_map (fun (r, ks) -> if is_state r then Some (Olart.intern r, ks) else None) a.Olart.skeys in
   let new_cur db = C.gst_new_with true fuel prog viewers state_keys db None in
   let cur = ref (new_cur (C.add_facts a.Olart.sinit [])) in
+  let before = ref !cur in (* the state before the last tick, for [rollback] *)
   let db_of () = C.cst_db !cur.C.gs_c in
   let last_rid = ref Z.zero_big_int in
   (* open connections, by id: whether they have had their snapshot of the shared state *)
@@ -163,10 +165,17 @@ let make (a : Olart.server) =
   in
   (* one event: its tick, and what follows from it *)
   let run ev rid : (run, string) result =
-    match Olart.event_input_error prog.C.decls schema a.Olart.sinput_contracts a.Olart.sinput_keys ev with
+    before := !cur;
+    (* [Platform.inputs_of], its messages read by [Ol_wire]; the input
+       contracts are checked before the ports' (Olart.event_input_error) *)
+    let given =
+      List.filter (C.input_ok prog.C.decls)
+        (("tick", [ C.VInt (C.ev_rid ev) ]) :: ("time", [ C.VInt (C.ev_rid ev); C.VInt (C.ev_time ev) ]) :: Ol_wire.expand_event schema ev)
+    in
+    match Olart.input_error a.Olart.sinput_contracts a.Olart.sinput_keys given with
     | Some error -> Error ("tick refused: " ^ error)
     | None ->
-    let inputs = List.map (fun (r, vs) -> (Olart.intern r, vs)) (C.inputs_of prog.C.decls schema ev) in
+    let inputs = List.map (fun (r, vs) -> (Olart.intern r, vs)) (List.filter (C.contract_ok schema.C.contract) given) in
     match C.gst_tick !cur true inputs with
     | None -> Error "tick did not reach a fixpoint within the fuel bound"
     | Some (gs, out) -> (
@@ -337,6 +346,7 @@ let make (a : Olart.server) =
     if bad <> [] then fail ("the stored state breaks this program's properties (or types), e.g. " ^ fact_text (List.hd bad));
     List.iter (fun (r, ks) -> if not (C.key_check db r ks) then fail ("the stored state breaks key " ^ r)) a.Olart.sstate_keys;
     cur := new_cur (C.add_facts db []);
+    before := !cur;
     last_rid := of_num last;
     jstrs (List.map fact_text (db_of ()))
   in
@@ -344,7 +354,8 @@ let make (a : Olart.server) =
   let nets_json () =
     let value = function
       | C.VStr s -> jstr s
-      | C.VInt z -> Z.string_of_big_int z
+      (* as text: a JSON reader in JavaScript rounds a number past 2^53 *)
+      | C.VInt z -> Printf.sprintf "{\"int\":\"%s\"}" (Z.string_of_big_int z)
       | C.VBool b -> string_of_bool b
       | _ -> "null"
     in
@@ -392,6 +403,7 @@ let make (a : Olart.server) =
        ("clock", fn1 (simple (fun rid now -> C.EvClock (rid, now))));
        ("boot", fn1 (simple (fun rid now -> C.EvBoot (rid, now))));
        ("extern", fn1 (fun now text -> simple (fun rid now -> C.EvExtern (rid, now, Js.to_string text)) now));
+       ("rollback", fn1 (fun () -> cur := !before));
        ("declared", fn1 (fun n -> Js.bool (declared (Js.to_string n))));
        ("lastRid", fn1 (fun () -> js_num !last_rid));
        ("stateRelations",

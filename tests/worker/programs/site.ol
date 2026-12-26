@@ -7,6 +7,7 @@ input  segment(rid: int, pos: int, seg: str)
 input  form(rid: int, key: str, value: str)
 input  header(rid: int, name: str, value: str)
 input  cookie(rid: int, name: str, value: str)
+input  ws_open(rid: int, conn: int)
 input  ws_msg(rid: int, conn: int, text: str)
 output response(rid: int, status: int, ctype: str, body: str) {
   key rid.
@@ -19,6 +20,9 @@ state seen(rid: int, kind: str, name: str, value: str) { key rid, kind, name. ke
 add seen(rid, "header", n, v) :- request(rid, _, "/seen"), header(rid, n, v).
 add seen(rid, "cookie", n, v) :- request(rid, _, "/seen"), cookie(rid, n, v).
 response(rid, 200, "text/plain", "seen") :- request(rid, _, "/seen").
+
+state opened(conn: int) { key conn. keep. }
+add opened(c) :- ws_open(_, c).
 
 state who(conn: int, user: str) { key conn. keep. }
 add who(c, u) :- ws_user(_, c, u).

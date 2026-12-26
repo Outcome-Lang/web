@@ -24,9 +24,12 @@
 //   once, before it first starts), and the cron reaches OL_CLOCK_BATCH of
 //   them (a variable; 400 if unset) each minute, in turn.
 // - [to net] requests are made with fetch(), from the contract alone;
-//   secrets are the Worker's secrets (wrangler secret put NAME). A streamed
-//   reply (reply stream sse / lines) is read one piece at a time: each
-//   piece's tick runs before the next piece is read.
+//   secrets are the Worker's secrets (wrangler secret put NAME), sent over
+//   https only, or to a binding (NAME.internal), or to a host that
+//   OL_NET_ALLOW_HTTP_SECRETS names (a variable, as for ol run). A request
+//   has OL_NET_DEADLINE seconds (a variable; 60) for its whole reply. A
+//   streamed reply (reply stream sse / lines) is read one piece at a time:
+//   each piece's tick runs before the next piece is read.
 // - The platform's ports: "%blobs" keeps files in R2 (the BLOBS binding),
 //   outside the state: PUT /__blob?name=... stores a body under a fresh id
 //   and the program learns of it as blob_stored(rid, id, user, name, ctype,
@@ -251,27 +254,50 @@ const MAX_BODY = 1 << 20; // a reply from the network, and a request's body
 const MAX_BLOB_BYTES = 16 << 20; // 16 MiB cap per uploaded blob
 const MAX_BLOB_FILES = 16; // max files per multipart upload
 const MAX_CACHE_ENTRIES = 256; // cap GET reply cache entries
-const MAX_WS_MSG_BYTES = 8192; // keep Protocol.dec_field safely under JS stack limit
+const MAX_WS_MSG_BYTES = 1 << 20; // a client's message, as ol run's
+// (these are runtime/ports/olnet.py's)
+const NET_DEADLINE = 60; // seconds for a request and its whole reply; for a stream, until its reply begins
 const MAX_STREAMS = 64; // streamed replies open at once
-const STREAM_IDLE = 60000; // a stream that sends nothing for this long (ms) is closed
-// The longest piece of a streamed reply, in bytes; a longer one is cut. It is
-// this small because the verified message decoder (Protocol.dec_field, as
-// js_of_ocaml compiles it) recurses once for each byte of a message, and a
-// JavaScript stack holds only some 9000 such calls: a longer piece would
-// fail its tick. (ol run, on OCaml's stack, takes pieces of a whole value.)
-const STREAM_PIECE = 4096;
+const STREAM_IDLE = 60000; // a stream that sends nothing for this long (ms) is closed,
+const PIECE_WAIT = 300000; // and one that sends no whole piece for this long
+const STREAM_PIECE = MAX_BODY; // the longest piece of a streamed reply; a longer one is cut
+
+// ---------- what a [to net] request may say, and where its secrets may go ----------
+// (runtime/ports/olnet.py has the same rules, for ol run)
+
+// headers that frame or route a request are the platform's; some servers read
+// a _ in a name as a -
+const RESERVED = new Set(["host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te",
+  "trailer", "expect", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"]);
+function reservedHeader(name) {
+  const n = name.toLowerCase().replace(/_/g, "-");
+  return RESERVED.has(n) || n.startsWith("proxy-");
+}
+const sendable = (text) => /^[\x20-\x7e\x80-\xff]*$/.test(text);
+
+// http:// is for this machine (wrangler dev), and for the hosts the operator
+// names, with their ports as in the contract's URL; 1 is any
+function secretsMayGoTo(url, env) {
+  if (url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return true;
+  const allowed = String(env.OL_NET_ALLOW_HTTP_SECRETS ?? "");
+  return allowed === "1" || allowed.split(",").some((h) => h.trim().toLowerCase() === url.host);
+}
+
+// a value as JSON; an integer is a number, exact at any size
+const jsonValue = (v) => (typeof v === "bigint" ? v.toString() : JSON.stringify(v));
 
 // ---------- replies from the network, read with a bound ----------
 
-// At most max bytes of a reply's body, as text; the rest is not read.
-async function readCapped(res, max) {
-  if (!res.body) return "";
+// At most max bytes of a reply's body; the rest is not read, nor is any more
+// of it once ended (a promise that fails) does.
+async function readCapped(res, max, ended) {
+  if (!res.body) return new Uint8Array(0);
   const reader = res.body.getReader();
   const parts = [];
   let n = 0;
   try {
     while (n < max) {
-      const { done, value } = await reader.read();
+      const { done, value } = await (ended ? Promise.race([reader.read(), ended]) : reader.read());
       if (done) break;
       parts.push(value.subarray(0, max - n));
       n += Math.min(value.length, max - n);
@@ -282,7 +308,26 @@ async function readCapped(res, max) {
   const all = new Uint8Array(n);
   let at = 0;
   for (const part of parts) { all.set(part, at); at += part.length; }
-  return fromUtf8.decode(all);
+  return all;
+}
+
+// bytes, with every copy of a secret in them covered by stars, as many: what
+// is cut off afterwards still holds no part of a masked copy. Copies are
+// looked for before any is covered, since two may overlap.
+function mask(bytes, secrets) {
+  const found = [];
+  for (const s of secrets) {
+    if (!s.length) continue;
+    for (let i = bytes.indexOf(s[0]); i >= 0; i = bytes.indexOf(s[0], i + 1)) {
+      let k = 1;
+      while (k < s.length && bytes[i + k] === s[k]) k++;
+      if (k === s.length) found.push([i, i + k]);
+    }
+  }
+  if (!found.length) return bytes;
+  const out = bytes.slice();
+  for (const [i, j] of found) out.fill(42, i, j);
+  return out;
 }
 
 // The lines of a body, as read() gives it (null at its end), without their
@@ -333,20 +378,15 @@ function cutBytes(piece, limit) {
 // The pieces of a streamed body, as text: its non-empty lines ("lines"), or
 // the data of its server-sent events ("sse": the data lines of each event,
 // joined by newlines; an event ends at an empty line, and one the body ends
-// inside is dropped). Each is masked, then cut to limit bytes.
+// inside is dropped). Each is masked, then cut to limit bytes. The secrets are bytes.
 // (runtime/ports/olnet.py's pieces, for ol run, is the same.)
 async function* streamPieces(read, kind, limit, secrets = []) {
   // lines are held a little past the limit: a secret that starts before it is
   // masked whole, and the cut can find a character boundary
-  const extra = Math.max(0, ...secrets.map((x) => utf8.encode(x).length));
-  const mask = (bytes) => {
-    let t = fromUtf8.decode(bytes);
-    for (const x of secrets) if (x) t = t.split(x).join("*".repeat(x.length));
-    return utf8.encode(t);
-  };
+  const extra = Math.max(0, ...secrets.map((s) => s.length));
   if (kind === "lines") {
     for await (const [line] of linesOf(read, limit + extra + 4)) {
-      if (line.length) yield fromUtf8.decode(cutBytes(mask(line), limit));
+      if (line.length) yield fromUtf8.decode(cutBytes(mask(line, secrets), limit));
     }
     return;
   }
@@ -365,7 +405,7 @@ async function* streamPieces(read, kind, limit, secrets = []) {
     } else if (isData(line)) {
       let v = line.subarray(Math.min(5, line.length));
       if (v.length && v[0] === 32) v = v.subarray(1);
-      v = mask(v);
+      v = mask(v, secrets);
       if (size <= limit) {
         if (has) { data.push(utf8.encode("\n")); size += 1; }
         data.push(v);
@@ -419,7 +459,7 @@ export class OLProgram {
   start() {
     const meta = (k) => this.meta(k);
     const ol = (this.ol = OLServer.load(SERVER));
-    this.nets = JSON.parse(ol.nets());
+    this.nets = JSON.parse(ol.nets(), (_, v) => (v && typeof v.int === "string" ? BigInt(v.int) : v));
     this.portRels = JSON.parse(ol.ports()); // port name -> {out: [...], in: [...]}
     this.sql.exec("CREATE TABLE IF NOT EXISTS ol_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS ol_facts (f TEXT PRIMARY KEY)");
@@ -452,7 +492,10 @@ export class OLProgram {
       }
     }
     this.version = meta("last_rid") || "0"; // changes with the state: ETags of cached replies
-    ol.restore(facts, Number(this.version));
+    // ids are never given out twice, also those of ticks that changed nothing,
+    // which are stored nowhere: they start at the clock (in milliseconds), and
+    // no object runs a tick every millisecond
+    ol.restore(facts, Math.max(Number(this.version), Date.now()));
     console.log(`ol: ${facts.length} state facts; ${ol.report()[0]}`);
     this.started = true;
     // no connection survives a restart; boot(rid) is the first tick after it
@@ -460,18 +503,27 @@ export class OLProgram {
   }
 
   // A tick's result: store its state change, then send its messages and
-  // hand its port facts on. A tick that failed changed nothing.
+  // hand its port facts on. A tick that failed changed nothing; one whose
+  // change cannot be stored fails, and the program goes back with it.
   apply(r, what) {
     if (!r.ok) {
       console.log(`ol: ${what} -> failed: ${r.error.split("\n")[0]}`);
       return r;
     }
     if (r.dels.length || r.adds.length) {
-      this.ctx.storage.transactionSync(() => {
-        for (const f of r.dels) this.sql.exec("DELETE FROM ol_facts WHERE f = ?", f);
-        for (const f of r.adds) this.sql.exec("INSERT OR IGNORE INTO ol_facts (f) VALUES (?)", f);
-        this.sql.exec("INSERT OR REPLACE INTO ol_meta (k, v) VALUES ('last_rid', ?)", String(this.ol.lastRid()));
-      });
+      try {
+        this.ctx.storage.transactionSync(() => {
+          for (const f of r.dels) this.sql.exec("DELETE FROM ol_facts WHERE f = ?", f);
+          for (const f of r.adds) this.sql.exec("INSERT OR IGNORE INTO ol_facts (f) VALUES (?)", f);
+          this.sql.exec("INSERT OR REPLACE INTO ol_meta (k, v) VALUES ('last_rid', ?)", String(this.ol.lastRid()));
+        });
+      } catch (e) {
+        this.ol.rollback();
+        const error = "storage failed, so this tick was rolled back: " + String(e && e.message || e);
+        console.log(`ol: ${what} -> ${error}`);
+        return { ok: false, unstored: true, error, rid: r.rid, conn: r.conn, status: 500, headers: [["Content-Type", "text/plain; charset=utf-8"]],
+          body: "storage failed, so nothing was changed\n", sends: [], ports: [], dels: [], adds: [] };
+      }
       this.version = String(this.ol.lastRid());
       this.replies.clear();
     }
@@ -515,8 +567,8 @@ export class OLProgram {
     if (request.method !== "GET" && request.method !== "HEAD") {
       // Read capped bytes (+1 to detect overflow) instead of unbounded request.text().
       const raw = await readCapped(request, MAX_BODY + 1);
-      if (utf8.encode(raw).length > MAX_BODY) return new Response("the request body is too large\n", { status: 413 });
-      body = raw;
+      if (raw.length > MAX_BODY) return new Response("the request body is too large\n", { status: 413 });
+      body = fromUtf8.decode(raw);
     }
     const headers = [...request.headers].filter(([k]) => k !== "upgrade" && k !== "x-ol-until");
     const r = this.apply(
@@ -574,7 +626,12 @@ export class OLProgram {
     const r = this.ol.open(Date.now());
     const conn = r.conn;
     this.sockets.set(conn, server);
-    this.apply(r, `ws #${conn} opened`);
+    if (this.apply(r, `ws #${conn} opened`).unstored) {
+      // the program never knew of it, and it has not had the shared state
+      this.sockets.delete(conn);
+      this.apply(this.ol.close(Date.now(), conn), `ws #${conn} closed`);
+      return new Response("storage failed\n", { status: 503 });
+    }
     // who opened it, for programs with the access port
     const user = request.headers.get("x-ol-user") || "";
     if (this.portRels && Object.entries(config.ports).some(([p, cmd]) => cmd === "%access" && this.portRels[p]?.in.includes("ws_user"))) {
@@ -797,7 +854,7 @@ export class OLProgram {
       return;
     }
     const [, fields] = decodeMessage(text);
-    const secrets = [];
+    const secrets = []; // those the request has, as bytes
     let status = 0, body = "";
     let st = null;
     if (c.stream) {
@@ -809,65 +866,89 @@ export class OLProgram {
       st = { stopped: false, abort: new AbortController() };
       this.streams.set(text, st);
     }
+    // The whole of a request and its reply (a stream: until its reply begins)
+    // within the deadline, however slowly the service answers. ended is a
+    // promise that fails then, for what does not heed the signal.
+    const abort = st ? st.abort : new AbortController();
+    const within = intVar(this.env.OL_NET_DEADLINE, NET_DEADLINE);
+    let late = false;
+    const deadline = setTimeout(() => { late = true; abort.abort(); }, within * 1000);
+    const ended = new Promise((_, no) => abort.signal.addEventListener("abort", () => no(new Error("ended"))));
+    ended.catch(() => {});
     try {
-      const values = c.fields.map((f, i) => [f, fields[i]]).concat(c.fixed);
+      const values = new Map(c.fields.map((f, i) => [f, fields[i]]).concat(c.fixed));
+      const target = new URL(c.url);
+      // a host NAME.internal is the Worker's binding NAME (a Durable Object or
+      // Container namespace), one object per instance: a request to it crosses
+      // no network. Anything else is the network.
+      let send = (u, init) => fetch(u, init), bound = false;
+      if (target.hostname.endsWith(".internal")) {
+        const binding = target.hostname.slice(0, -".internal".length).toUpperCase().replace(/-/g, "_");
+        const ns = this.env[binding];
+        if (!ns || typeof ns.idFromName !== "function") throw new Error(`no binding ${binding} for ${target.hostname} (wrangler.toml)`);
+        const stub = ns.get(ns.idFromName(this.name));
+        send = (u, init) => stub.fetch(u, init);
+        bound = true;
+      }
       const headers = {};
       for (const [h, parts] of c.headers) {
+        if (reservedHeader(h)) throw new Error(`a request does not set the header ${h}`);
         headers[h] = parts.map(([kind, x]) => {
           if (kind !== "secret") return x;
-          const s = this.env[x];
-          if (s === undefined) throw new Error(`the secret ${x} is not set (wrangler secret put ${x})`);
-          secrets.push(s);
+          if (!bound && !secretsMayGoTo(target, this.env)) throw new Error(`the secret ${x} goes over https:// only (or to a host in OL_NET_ALLOW_HTTP_SECRETS)`);
+          if (typeof this.env[x] !== "string") throw new Error(`the secret ${x} is not set (wrangler secret put ${x})`);
+          // without the line end a file left on it, which a header drops too:
+          // the reply is searched for what is sent
+          const s = this.env[x].replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+          if (!sendable(s)) throw new Error(`the secret ${x} has a character no header can carry`);
+          secrets.push(utf8.encode(s));
           return s;
         }).join("");
+        // (without the value: it may have a secret)
+        if (!sendable(headers[h])) throw new Error(`the value of the header ${h} has a character no header can carry`);
       }
       let url = c.url, data;
-      const plain = (v) => (typeof v === "bigint" ? v.toString() : v);
-      const byName = Object.fromEntries(values);
       const query = () => {
-        const q = new URLSearchParams(values.map(([f, v]) => [f, typeof v === "boolean" ? JSON.stringify(v) : String(plain(v))])).toString();
+        const q = new URLSearchParams([...values].map(([f, v]) => [f, String(v)])).toString();
         if (q) url += (url.includes("?") ? "&" : "?") + q;
       };
       if (c.blob) {
         // the body is a file of the blobs port; the fields go in the query string
-        const obj = this.env.BLOBS ? await this.env.BLOBS.get(this.blobKey(String(byName[c.blob]))) : null;
-        if (!obj) throw new Error(`no file ${byName[c.blob]} for the body of ${name}`);
+        const obj = this.env.BLOBS ? await this.env.BLOBS.get(this.blobKey(String(values.get(c.blob)))) : null;
+        if (!obj) throw new Error(`no file ${values.get(c.blob)} for the body of ${name}`);
         query();
         data = obj.body;
         headers["Content-Type"] = obj.httpMetadata?.contentType || "application/octet-stream";
         headers["Content-Length"] = String(obj.size);
       } else if (c.body !== null && c.body !== undefined) {
         // a template of the fields: each {{name}} is its value, JSON-encoded
-        data = c.body.replace(/\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g, (_, f) => JSON.stringify(plain(byName[f])));
+        data = c.body.replace(/\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}/g, (_, f) => {
+          if (!values.has(f)) throw new Error(`the body template of ${name} has {{${f}}}, which is not one of its fields`);
+          return jsonValue(values.get(f));
+        });
         if (!Object.keys(headers).some((h) => h.toLowerCase() === "content-type")) headers["Content-Type"] = "application/json";
       } else if (c.method === "GET" || c.method === "DELETE") {
         query();
       } else {
-        data = JSON.stringify(Object.fromEntries(values.map(([f, v]) => [f, plain(v)])));
+        data = "{" + [...values].map(([f, v]) => JSON.stringify(f) + ":" + jsonValue(v)).join(",") + "}";
         if (!Object.keys(headers).some((h) => h.toLowerCase() === "content-type")) headers["Content-Type"] = "application/json";
       }
-      // a host NAME.internal is the Worker's binding NAME (a Durable Object or
-      // Container namespace), one object per instance; anything else is the network
-      const host = new URL(url).hostname;
-      let send = (u, init) => fetch(u, init);
-      if (host.endsWith(".internal")) {
-        const binding = host.slice(0, -".internal".length).toUpperCase().replace(/-/g, "_");
-        const ns = this.env[binding];
-        if (!ns || typeof ns.idFromName !== "function") throw new Error(`no binding ${binding} for ${host} (wrangler.toml)`);
-        const stub = ns.get(ns.idFromName(this.name));
-        send = (u, init) => stub.fetch(u, init);
-      }
       // no redirects: a request (and its secret) only ever goes to the contract's URL
-      const res = await send(url, { method: c.method, headers, body: data, redirect: "manual", signal: st ? st.abort.signal : undefined });
+      const res = await Promise.race([send(url, { method: c.method, headers, body: data, redirect: "manual", signal: abort.signal }), ended]);
       status = res.status;
       if (st && res.ok && res.body) {
+        // from here the stream's own bounds hold
+        clearTimeout(deadline);
         const reader = res.body.getReader();
-        // a read that waits longer than STREAM_IDLE ends the stream
-        let idle;
+        // a read that waits longer than STREAM_IDLE ends the stream, and so
+        // does one that waits for the rest of a piece longer than PIECE_WAIT
+        let idle, since = Date.now();
         const read = async () => {
-          const timeout = new Promise((_, no) => { idle = setTimeout(() => no(new Error("no data for " + STREAM_IDLE / 1000 + " s")), STREAM_IDLE); });
+          const wait = Math.min(STREAM_IDLE, Math.max(since + PIECE_WAIT - Date.now(), 0));
+          const why = wait < STREAM_IDLE ? `no whole piece within ${PIECE_WAIT / 1000} s` : `no data for ${STREAM_IDLE / 1000} s`;
+          const timeout = new Promise((_, no) => { idle = setTimeout(() => no(new Error(why)), wait); });
           try {
-            const { done, value } = await Promise.race([reader.read(), timeout]);
+            const { done, value } = await Promise.race([reader.read(), timeout, ended]);
             return done ? null : value;
           } finally {
             clearTimeout(idle);
@@ -880,6 +961,7 @@ export class OLProgram {
             // the piece's tick, before anything more is read
             this.apply(this.ol.extern(Date.now(), encodeMessage(name + "_chunk", [...fields, seq++, status, piece])), `${name}_chunk`);
             if (st.stopped) break;
+            since = Date.now();
           }
         } catch (e) {
           if (!st.stopped) {
@@ -891,20 +973,20 @@ export class OLProgram {
         }
       } else {
         // read a little past the cut, so a secret that starts before it is read whole
-        const extra = Math.max(0, ...secrets.map((x) => utf8.encode(x).length));
-        body = await readCapped(res, MAX_BODY + extra);
+        const extra = Math.max(0, ...secrets.map((s) => s.length));
+        body = fromUtf8.decode(mask(await readCapped(res, MAX_BODY + extra, ended), secrets));
       }
     } catch (e) {
       if (!(st && st.stopped && status)) {
         status = 0;
-        body = st && st.stopped ? "closed before the reply began" : String(e && e.message || e);
+        body = st && st.stopped ? "closed before the reply began" : late ? `no whole reply within ${within} s` : String(e && e.message || e);
       }
     } finally {
+      clearTimeout(deadline);
       if (st) this.streams.delete(text);
     }
-    for (const s of secrets) if (s) body = body.split(s).join("*".repeat(s.length));
-    // the bound is in bytes, as ol run's is
-    if (utf8.encode(body).length > MAX_BODY) body = fromUtf8.decode(cutBytes(utf8.encode(body), MAX_BODY));
+    // (an error's text too may quote what was sent.) The bound is in bytes, as ol run's is
+    body = fromUtf8.decode(cutBytes(mask(utf8.encode(body), secrets), MAX_BODY));
     const reply = (st, b) => this.apply(this.ol.extern(Date.now(), encodeMessage(name + "_reply", [...fields, st, b])), `${name}_reply`);
     try {
       reply(status, body);
