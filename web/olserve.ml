@@ -18,10 +18,12 @@
      ol.initial()                            // a new store's facts (as text): the program's init facts
      ol.restore(facts, lastRid)              // the stored facts (as text); throws if they break the program
      ol.http(now, method, target, ctype, body, headers, random)
-                                             // -> result, with .status .headers .body
+                                             // -> result, with .status .headers .body, and .why for a 500 (for the log)
      ol.open(now)                            // a connection opens -> result, with .conn
      ol.message(now, conn, text), ol.close(now, conn)
      ol.clock(now), ol.boot(now), ol.extern(now, text)
+     ol.maxFields(n)                         // at most n form fields, headers and cookies in a request (2000)
+     ol.headersRead()                        // the headers the rules read, ["*"] for any
      ol.rollback()                           // the last event's state change could not be stored: it did not happen
      ol.declared(name), ol.nets(), ol.ports(), ol.report(), ol.lastRid(), ol.stateRelations()
 
@@ -54,7 +56,7 @@ let header_safe v = not (String.exists (fun c -> Char.code c < 32 || Char.code c
    not one the platform sets itself (Server.program_header) *)
 let platform_headers =
   [ "content-length"; "content-type"; "connection"; "transfer-encoding"; "location"; "upgrade";
-    "content-security-policy"; "x-content-type-options"; "content-encoding"; "x-dns-prefetch-control" ]
+    "x-content-type-options"; "content-encoding"; "x-dns-prefetch-control" ]
 
 let program_header name value : (string * string, string) result =
   let n = String.lowercase_ascii name in
@@ -67,6 +69,34 @@ let program_header name value : (string * string, string) result =
   else if not (header_safe value) then Error (Printf.sprintf "the value of header %s is one line" name)
   else if List.mem n platform_headers then Error (Printf.sprintf "the platform sets %s itself" name)
   else Ok (name, value)
+
+(* A request as the core gets it, or the status and text to refuse it with
+   (Server.admit_event): each field, header and cookie becomes a fact, so they
+   are counted before any is made. *)
+let max_head = 65536
+
+let admit ~max_fields meth target ctype body headers : (string, int * string) result =
+  let parts sep s = if s = "" then 0 else String.fold_left (fun n c -> if c = sep then n + 1 else n) 1 s in
+  (* a media type is the same in any case, and the core looks for the form
+     type in lower case; its parameters keep theirs *)
+  let ctype =
+    let i = Option.value ~default:(String.length ctype) (String.index_opt ctype ';') in
+    String.lowercase_ascii (String.sub ctype 0 i) ^ String.sub ctype i (String.length ctype - i)
+  in
+  let query =
+    match String.index_opt target '?' with
+    | Some i -> parts '&' (String.sub target (i + 1) (String.length target - i - 1))
+    | None -> 0
+  in
+  let form = if String.starts_with ~prefix:"application/x-www-form-urlencoded" ctype then parts '&' body else 0 in
+  let cookies = List.fold_left (fun n (k, v) -> if k = "cookie" then n + parts ';' v else n) 0 headers in
+  let head = List.fold_left (fun n (k, v) -> n + String.length k + String.length v + 4) (String.length meth + String.length target) headers in
+  let refuse status what = Error (status, Printf.sprintf "the request has more than %d %s\n" max_fields what) in
+  if head > max_head then Error (431, "the request's head is too large\n")
+  else if query + form > max_fields then refuse 413 "form fields"
+  else if List.compare_length_with headers max_fields > 0 then refuse 431 "headers"
+  else if cookies > max_fields then refuse 431 "cookies"
+  else Ok ctype
 
 type run = { out : C.db; dels : C.db; adds : C.db; sends : (Z.big_int * string) list; ports : (string * string * string) list }
 
@@ -86,6 +116,7 @@ let make (a : Olart.server) =
   let before = ref !cur in (* the state before the last tick, for [rollback] *)
   let db_of () = C.cst_db !cur.C.gs_c in
   let last_rid = ref Z.zero_big_int in
+  let max_fields = ref 2000 in
   (* open connections, by id: whether they have had their snapshot of the shared state *)
   let conns : (string, Z.big_int * bool ref) Hashtbl.t = Hashtbl.create 16 in
   (* a request, and what closes its streamed reply (NAME_stop) *)
@@ -233,11 +264,12 @@ let make (a : Olart.server) =
     Js.Unsafe.obj (Array.of_list (fields @ extra))
   in
   let event_of f now = let rid = next_rid now in (rid, run (f rid) rid) in
-  (* The reply to a request (Server.respond): one response or redirect of
-     this tick, with the headers the program adds. *)
-  let reply rid res =
+  (* The reply to a request (Server.respond_why): one response or redirect of
+     this tick, with the headers the program adds; or why there is none, which
+     names the program's outcomes and facts, so it is for the operator. *)
+  let reply rid res : (int * (string * string) list * string, string) result =
     match res with
-    | Error msg -> (500, [ ("Content-Type", "text/plain; charset=utf-8") ], msg)
+    | Error msg -> Error msg
     | Ok r -> (
         let mine = mine rid r.out in
         let responses =
@@ -245,13 +277,13 @@ let make (a : Olart.server) =
             (fun ((r, vs) : C.fact) ->
               match (r, vs) with
               | "response", [ _; C.VInt _; C.VStr ct; C.VStr _ ] when not (header_safe ct) ->
-                  Some (500, [ ("Content-Type", "text/plain") ], "a content type is one line\n")
+                  Some (Error "a content type is one line\n")
               | "redirect", [ _; C.VStr loc ] when not (header_safe loc) ->
-                  Some (500, [ ("Content-Type", "text/plain") ], "a redirect's location is one line\n")
-              | "response", [ _; C.VInt s; C.VStr _; C.VStr _ ] when Z.lt_big_int s (Z.big_int_of_int 100) || Z.gt_big_int s (Z.big_int_of_int 599) ->
-                  Some (500, [ ("Content-Type", "text/plain") ], "a response's status is 100 to 599\n")
-              | "response", [ _; C.VInt s; C.VStr ct; C.VStr b ] -> Some (Z.int_of_big_int s, [ ("Content-Type", ct) ], b)
-              | "redirect", [ _; C.VStr loc ] -> Some (303, [ ("Location", loc) ], "")
+                  Some (Error "a redirect's location is one line\n")
+              | "response", [ _; C.VInt s; C.VStr _; C.VStr _ ] when Z.lt_big_int s (Z.big_int_of_int 200) || Z.gt_big_int s (Z.big_int_of_int 599) ->
+                  Some (Error "a response's status is 200 to 599\n")
+              | "response", [ _; C.VInt s; C.VStr ct; C.VStr b ] -> Some (Ok (Z.int_of_big_int s, [ ("Content-Type", ct) ], b))
+              | "redirect", [ _; C.VStr loc ] -> Some (Ok (303, [ ("Location", loc) ], ""))
               | _ -> None)
             mine
         in
@@ -265,18 +297,17 @@ let make (a : Olart.server) =
             ([], []) mine
         in
         match responses with
-        | _ when bad <> [] -> (500, [ ("Content-Type", "text/plain") ], String.concat "\n" bad ^ "\n")
-        | [ (s, hs, b) ] -> (s, hs @ extra, b)
-        | [] -> (500, [ ("Content-Type", "text/plain") ], "the program produced no response for this request\n")
-        | _ ->
-            ( 500,
-              [ ("Content-Type", "text/plain") ],
-              "the program produced several responses for this request:\n" ^ String.concat "\n" (List.map fact_text mine) ^ "\n" ))
+        | _ when bad <> [] -> Error (String.concat "\n" bad ^ "\n")
+        | [ Ok (s, hs, b) ] -> Ok (s, hs @ extra, b)
+        | [ Error why ] -> Error why
+        | [] -> Error "the program produced no response for this request\n"
+        | _ -> Error ("the program produced several responses for this request:\n" ^ String.concat "\n" (List.map fact_text mine) ^ "\n"))
   in
-  let with_reply rid res (status, headers, text) =
+  (* why: the reason for a 500, for the log (Server.respond_public) *)
+  let with_reply ?(why = "") rid res (status, headers, text) =
     result rid res
       ~extra:
-        [ ("status", Js.Unsafe.inject (Js.number_of_float (float_of_int status)));
+        [ ("why", Js.Unsafe.inject (Js.string why)); ("status", Js.Unsafe.inject (Js.number_of_float (float_of_int status)));
           ("headers", Js.Unsafe.inject (Js.array (Array.of_list (List.map (fun (k, v) -> jstrs [ k; v ]) headers))));
           ("body", Js.Unsafe.inject (Js.string text)) ]
   in
@@ -290,15 +321,35 @@ let make (a : Olart.server) =
              (String.lowercase_ascii (Js.to_string (Js.Unsafe.coerce kv.(0))), Js.to_string (Js.Unsafe.coerce kv.(1))))
     in
     let rid = next_rid now in
+    let plain = [ ("Content-Type", "text/plain; charset=utf-8") ] in
+    match admit ~max_fields:!max_fields meth target ctype body headers with
+    | Error (status, why) -> with_reply rid (Error why) (status, plain, why)
+    | Ok ctype ->
     let ev = C.EvHttp (rid, now, meth, target, ctype, body, headers, random) in
     (* a program only gets UTF-8 text (Platform.text_ok): a request whose
        path, fields or headers are not is answered here, without a tick *)
     if List.exists (fun (_, vs) -> not (List.for_all C.text_ok vs)) (C.expand_event schema ev) then
       with_reply rid (Error "the request's text is not UTF-8\n")
-        (400, [ ("Content-Type", "text/plain; charset=utf-8") ], "the request's text is not UTF-8\n")
+        (400, plain, "the request's text is not UTF-8\n")
     else
       let res = run ev rid in
-      with_reply rid res (reply rid res)
+      match reply rid res with
+      | Ok r -> with_reply rid res r
+      | Error why ->
+          with_reply ~why rid res
+            (500, plain, Printf.sprintf "the request failed (request %s in the server's log)\n" (Z.string_of_big_int rid))
+  in
+  (* The headers whose values the program's rules can read, in lower case; "*"
+     is any of them (a rule that does not name the one it reads). *)
+  let headers_read () =
+    let rules = List.concat prog.C.strata @ prog.C.next_rules in
+    let read = function
+      | C.LPos ("header", args) | C.LNeg ("header", args) -> (
+          match args with [ _; C.PConst (C.VStr n); _ ] -> Some (String.lowercase_ascii n) | _ -> Some "*")
+      | C.LPos ("cookie", _) | C.LNeg ("cookie", _) -> Some "cookie"
+      | _ -> None
+    in
+    List.sort_uniq compare (List.concat_map (fun (r : C.rule) -> List.filter_map read r.C.body) rules)
   in
   (* A connection is named by the id of the tick that opens it; once that
      tick is done it gets every shared fact (its view of scoped ones:
@@ -404,6 +455,8 @@ let make (a : Olart.server) =
        ("boot", fn1 (simple (fun rid now -> C.EvBoot (rid, now))));
        ("extern", fn1 (fun now text -> simple (fun rid now -> C.EvExtern (rid, now, Js.to_string text)) now));
        ("rollback", fn1 (fun () -> cur := !before));
+       ("maxFields", fn1 (fun n -> max_fields := Z.int_of_big_int (of_num n)));
+       ("headersRead", fn1 (fun () -> jstrs (headers_read ())));
        ("declared", fn1 (fun n -> Js.bool (declared (Js.to_string n))));
        ("lastRid", fn1 (fun () -> js_num !last_rid));
        ("stateRelations",

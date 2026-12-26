@@ -23,7 +23,8 @@ test('server checks the whole event before evaluating any rule, including messag
     const result = http(method, target);
     assert.equal(result.ok, false, method + ' ' + target);
     assert.equal(result.status, 500);
-    assert.match(result.body, new RegExp(diagnostic));
+    assert.match(result.why, new RegExp(diagnostic));
+    assert.match(result.body, /^the request failed/);
     for (const field of ['adds','dels','sends','ports']) assert.deepEqual(result[field], []);
     assert.equal(evaluated, 0, 'rejected input must not execute the password_hash rule');
   }

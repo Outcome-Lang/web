@@ -5,3 +5,4 @@ stream outcome-lang/examples/egress/stream.ol
 inst tests/worker/programs/inst.ol --instances
 site tests/worker/programs/site.ol --static tests/worker/static
 net tests/worker/programs/net.ol
+files tests/worker/programs/files.ol --cache-gets

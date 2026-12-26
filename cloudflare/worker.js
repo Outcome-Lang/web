@@ -18,6 +18,12 @@
 //   ACCESS_AUD are set), before it serves anything: the signed-in user's
 //   email reaches the program as the header x-ol-user, which no client can
 //   set itself. The assertion does not: it signs in whoever has it.
+// - A request that a page of another site sent is refused, but for GET, HEAD
+//   and OPTIONS (OL_ALLOW_CROSS_ORIGIN_POST = 1, a variable, lets them in);
+//   so is one with more than OL_MAX_FIELDS form fields, headers or cookies
+//   (2000 if unset). Why a request failed is in the log, under the number
+//   its reply names; with OL_SHOW_ERRORS = 1 the reply says it too (for
+//   wrangler dev: it names the program's facts). All as in ol run.
 // - A cron trigger (every minute) delivers clock ticks, for programs that
 //   declare clock(rid): a deadline is met within a minute, not a second.
 //   With instances, an index object remembers which exist (each tells it
@@ -41,7 +47,7 @@
 // Written by `ol-cloudflare`; the files it imports are written next to
 // it. See docs/language.md, "Hosting on Cloudflare".
 
-import { pbkdf2Sync } from "node:crypto";
+import { createHash, pbkdf2Sync } from "node:crypto";
 import { Buffer } from "node:buffer";
 import * as olserve from "./olserve.js";
 import { server as SERVER, files, config } from "./ol-files.js";
@@ -62,39 +68,19 @@ const intVar = (v, unset) => (/^[0-9]{1,9}$/.test(String(v ?? "")) && Number(v) 
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    // the instance, from the path (/i/NAME/...) or the one object
-    let name = "main", path = url.pathname;
-    if (config.instances) {
-      const m = /^\/i\/([A-Za-z0-9_.-]{1,64})(\/.*)?$/.exec(url.pathname);
-      if (!m) return new Response("not found (instances live at /i/NAME/)\n", { status: 404 });
-      name = m[1];
-      path = m[2] || "/";
-      if (name === INDEX) return new Response("not found\n", { status: 404 });
+    let r;
+    try {
+      r = await answer(request, env);
+    } catch (e) {
+      // the program could not be started, or its object was stopped
+      console.log(`ol: ${request.method} ${new URL(request.url).pathname} failed: ${oneLine(e && e.message || e)}`);
+      r = new Response("the request failed\n", { status: 500 });
     }
-    if (path.startsWith("/__ol/")) return new Response("not found\n", { status: 404 });
-    // who is asking: Cloudflare Access's assertion, checked here, before
-    // anything is served; the program sees the email as x-ol-user and nothing else
-    const who = await accessUser(request, env);
-    if (who === null) return new Response("forbidden (no valid Cloudflare Access assertion)\n", { status: 403 });
-    const f = files[path];
-    const isWs = (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
-    if (f && request.method === "GET" && !isWs) {
-      const [ctype, body, etag] = f;
-      const headers = { "Content-Type": ctype, ETag: etag, "Cache-Control": (who.until ? "private" : "public") + ", max-age=60, must-revalidate" };
-      if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
-      return new Response(body, { headers });
-    }
-    const headers = new Headers(request.headers);
-    for (const h of ["x-ol-user", "x-ol-instance", "x-ol-until"]) headers.delete(h);
-    withoutAccess(headers);
-    if (who.user) headers.set("x-ol-user", who.user);
-    if (who.until) headers.set("x-ol-until", String(who.until)); // for the object: when a connection ends
-    if (config.instances) headers.set("x-ol-instance", name);
-    const target = new URL(request.url);
-    target.pathname = path;
-    const req = new Request(target.toString(), { method: request.method, headers, body: request.body, redirect: "manual" });
-    return instanceOf(env, name).fetch(req);
+    if (r.webSocket) return r;
+    // a reply is what its type says, never what a browser guesses from it
+    r = new Response(r.body, r);
+    r.headers.set("X-Content-Type-Options", "nosniff");
+    return r;
   },
   async scheduled(event, env, ctx) {
     if (!config.instances) {
@@ -125,6 +111,61 @@ export default {
     })());
   },
 };
+
+async function answer(request, env) {
+  const url = new URL(request.url);
+  // the instance, from the path (/i/NAME/...) or the one object
+  let name = "main", path = url.pathname;
+  if (config.instances) {
+    const m = /^\/i\/([A-Za-z0-9_.-]{1,64})(\/.*)?$/.exec(url.pathname);
+    if (!m) return new Response("not found (instances live at /i/NAME/)\n", { status: 404 });
+    name = m[1];
+    path = m[2] || "/";
+    if (name === INDEX) return new Response("not found\n", { status: 404 });
+  }
+  if (path.startsWith("/__ol/")) return new Response("not found\n", { status: 404 });
+  // who is asking: Cloudflare Access's assertion, checked here, before
+  // anything is served; the program sees the email as x-ol-user and nothing else
+  const who = await accessUser(request, env);
+  if (who === null) return new Response("forbidden (no valid Cloudflare Access assertion)\n", { status: 403 });
+  if (!ownSite(request, url) && env.OL_ALLOW_CROSS_ORIGIN_POST !== "1") {
+    console.log(`ol: ${request.method} ${path} refused: sent by a page of another site (OL_ALLOW_CROSS_ORIGIN_POST = 1 lets such requests in)`);
+    return new Response("a page of another site cannot send this request\n", { status: 403 });
+  }
+  const f = files[path];
+  const isWs = (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
+  if (f && request.method === "GET" && !isWs) {
+    const [ctype, body, etag] = f;
+    const headers = { "Content-Type": ctype, ETag: etag, "Cache-Control": (who.until ? "private" : "public") + ", max-age=60, must-revalidate" };
+    if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
+    return new Response(body, { headers });
+  }
+  const headers = new Headers(request.headers);
+  for (const h of ["x-ol-user", "x-ol-instance", "x-ol-until"]) headers.delete(h);
+  withoutAccess(headers);
+  if (who.user) headers.set("x-ol-user", who.user);
+  if (who.until) headers.set("x-ol-until", String(who.until)); // for the object: when a connection ends
+  if (config.instances) headers.set("x-ol-instance", name);
+  const target = new URL(request.url);
+  target.pathname = path;
+  const req = new Request(target.toString(), { method: request.method, headers, body: request.body, redirect: "manual" });
+  return instanceOf(env, name).fetch(req);
+}
+
+const oneLine = (text) => String(text).trim().replace(/\s*\n\s*/g, " | ").slice(0, 4000);
+
+// Whether a page of this site sent the request, or no page did: a browser
+// says in Sec-Fetch-Site which site's page sent it, or else in Origin.
+function sameOrigin(request, url) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return true; // non-browser client
+  return origin.toLowerCase() === url.origin.toLowerCase();
+}
+function ownSite(request, url) {
+  if (["GET", "HEAD", "OPTIONS"].includes(request.method)) return true;
+  const site = request.headers.get("Sec-Fetch-Site");
+  return site === null ? sameOrigin(request, url) : ["same-origin", "none"].includes(site.trim().toLowerCase());
+}
 
 // ---------- Cloudflare Access: the user's email, from the signed assertion ----------
 
@@ -253,7 +294,9 @@ const encodeMessage = (name, fields) => [name, ...fields.map(encodeField)].join(
 const MAX_BODY = 1 << 20; // a reply from the network, and a request's body
 const MAX_BLOB_BYTES = 16 << 20; // 16 MiB cap per uploaded blob
 const MAX_BLOB_FILES = 16; // max files per multipart upload
-const MAX_CACHE_ENTRIES = 256; // cap GET reply cache entries
+const MAX_BLOB_NAME = 255; // characters of a file's name
+const MAX_CACHE_ENTRIES = 256; // cached GET replies: at most so many,
+const MAX_CACHE_BYTES = 8 << 20; // and so many bytes (characters) of them together
 const MAX_WS_MSG_BYTES = 1 << 20; // a client's message, as ol run's
 // (these are runtime/ports/olnet.py's)
 const NET_DEADLINE = 60; // seconds for a request and its whole reply; for a stream, until its reply begins
@@ -425,6 +468,8 @@ function relOf(fact) {
 }
 
 const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+// (a reply to HEAD is the GET's headers)
+const bodyless = (request, status) => request.method === "HEAD" || [204, 205, 304].includes(status);
 const randomHex = () => hex(crypto.getRandomValues(new Uint8Array(16)));
 
 export class OLProgram {
@@ -434,7 +479,6 @@ export class OLProgram {
     this.sql = ctx.storage.sql;
     this.sockets = new Map(); // connection id -> WebSocket
     this.replies = new Map(); // with config.cacheGets: GET target -> reply, until the state changes
-    this.pending = new Map(); // rid of a request being answered -> its tick's port facts (blob_send)
     this.streams = new Map(); // an open streamed reply: its request's message -> { stopped, abort }
     this.name = null; // the instance's name: every request says it
     this.registered = false; // whether the index object knows of this instance
@@ -460,6 +504,8 @@ export class OLProgram {
     const meta = (k) => this.meta(k);
     const ol = (this.ol = OLServer.load(SERVER));
     this.nets = JSON.parse(ol.nets(), (_, v) => (v && typeof v.int === "string" ? BigInt(v.int) : v));
+    this.headersRead = [...ol.headersRead()];
+    ol.maxFields(intVar(this.env.OL_MAX_FIELDS, 2000));
     this.portRels = JSON.parse(ol.ports()); // port name -> {out: [...], in: [...]}
     this.sql.exec("CREATE TABLE IF NOT EXISTS ol_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS ol_facts (f TEXT PRIMARY KEY)");
@@ -506,10 +552,9 @@ export class OLProgram {
   // hand its port facts on. A tick that failed changed nothing; one whose
   // change cannot be stored fails, and the program goes back with it.
   apply(r, what) {
-    if (!r.ok) {
-      console.log(`ol: ${what} -> failed: ${r.error.split("\n")[0]}`);
-      return r;
-    }
+    // (r.why: the tick is kept, but it gave a request no reply that can be sent)
+    if (!r.ok || r.why) console.log(`ol: [request ${r.rid}] ${what} failed: ${oneLine(r.why || r.error)}`);
+    if (!r.ok) return r;
     if (r.dels.length || r.adds.length) {
       try {
         this.ctx.storage.transactionSync(() => {
@@ -520,9 +565,10 @@ export class OLProgram {
       } catch (e) {
         this.ol.rollback();
         const error = "storage failed, so this tick was rolled back: " + String(e && e.message || e);
-        console.log(`ol: ${what} -> ${error}`);
+        console.log(`ol: [request ${r.rid}] ${what} failed: ${error}`);
         return { ok: false, unstored: true, error, rid: r.rid, conn: r.conn, status: 500, headers: [["Content-Type", "text/plain; charset=utf-8"]],
-          body: "storage failed, so nothing was changed\n", sends: [], ports: [], dels: [], adds: [] };
+          why: error,
+          body: `the request failed (request ${r.rid} in the server's log)\n`, sends: [], ports: [], dels: [], adds: [] };
       }
       this.version = String(this.ol.lastRid());
       this.replies.clear();
@@ -534,7 +580,7 @@ export class OLProgram {
     for (const [port, name, text] of r.ports) {
       const cmd = port === "%net" ? "%net" : config.ports[port];
       if (cmd === "%net") this.ctx.waitUntil(this.net(name, text));
-      else if (cmd === "%blobs") this.blobCommand(r.rid, name, text);
+      else if (cmd === "%blobs") this.blobCommand(r, name, text);
       // "%access" has no outputs
     }
     return r;
@@ -559,10 +605,13 @@ export class OLProgram {
     if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket") return this.socket(request, url);
     if (url.pathname === "/__blob" || url.pathname.startsWith("/__blob/")) return this.blobUpload(request, url);
     const target = url.pathname + url.search;
-    // Never share cached GET replies across authenticated users or cookie/auth requests.
+    // A reply kept for one visitor is for others only who ask the same: with
+    // the same values of the headers the program reads. Not at all for who is
+    // signed in or has a cookie, nor if a rule may read any header.
     const hasAuth = Boolean(request.headers.get("x-ol-user") || request.headers.get("Cookie") || request.headers.get("Authorization"));
-    const cacheable = config.cacheGets && request.method === "GET" && !hasAuth;
-    if (cacheable && this.replies.has(target)) return this.cached(request, this.replies.get(target));
+    const cacheable = config.cacheGets && request.method === "GET" && !hasAuth && !this.headersRead.includes("*");
+    const asked = cacheable && JSON.stringify([target, ...this.headersRead.map((h) => request.headers.get(h))]);
+    if (cacheable && this.replies.has(asked)) return this.cached(request, this.replies.get(asked));
     let body = "";
     if (request.method !== "GET" && request.method !== "HEAD") {
       // Read capped bytes (+1 to detect overflow) instead of unbounded request.text().
@@ -571,54 +620,62 @@ export class OLProgram {
       body = fromUtf8.decode(raw);
     }
     const headers = [...request.headers].filter(([k]) => k !== "upgrade" && k !== "x-ol-until");
-    const r = this.apply(
-      this.ol.http(Date.now(), request.method, target, request.headers.get("Content-Type") || "", body, headers, randomHex()),
-      `${request.method} ${target}`);
-    const reply = { status: r.status, headers: r.headers, body: r.body };
+    const http = (now) => this.ol.http(now, request.method, target, request.headers.get("Content-Type") || "", body, headers, randomHex());
+    const r = this.apply(http(Date.now()), `${request.method} ${target}`);
+    const reply = { status: r.status, headers: r.headers, body: r.why && this.env.OL_SHOW_ERRORS === "1" ? r.why : r.body };
     // a tick that said blob_send(rid, id): the file is the body
-    const sent = this.pending.get(r.rid);
-    this.pending.delete(r.rid);
-    if (sent && r.ok) return this.blobReply(reply, sent);
+    if (r.blobSend && r.ok && !r.why) return this.blobReply(request, reply, r.blobSend);
     // only a GET that changed nothing and sets no cookies / private cache control
     const respBlocksCache = reply.headers.some(([k, v]) => {
       const lk = k.toLowerCase();
       return lk === "set-cookie" || (lk === "cache-control" && /private|no-store/i.test(v));
     });
-    if (cacheable && !respBlocksCache && r.ok && !r.dels.length && !r.adds.length && !r.sends.length && !r.ports.length) {
-      reply.etag = `W/"${config.build}-${this.version}"`;
-      if (this.replies.size >= MAX_CACHE_ENTRIES) {
-        const oldest = this.replies.keys().next().value;
-        if (oldest !== undefined) this.replies.delete(oldest);
+    const quiet = (x) => x.ok && !x.why && !x.dels.length && !x.adds.length && !x.sends.length && !x.ports.length;
+    if (cacheable && !respBlocksCache && quiet(r) && this.sameAgain(http, r)) {
+      reply.etag = `W/"${config.build}-${this.version}${this.headersRead.length ? "-" + createHash("sha256").update(asked).digest("hex").slice(0, 16) : ""}"`;
+      reply.size = reply.body.length + asked.length;
+      if (reply.size <= MAX_CACHE_BYTES) this.replies.set(asked, reply);
+      let size = 0;
+      for (const x of this.replies.values()) size += x.size;
+      for (const [k, x] of this.replies) {
+        if (this.replies.size <= MAX_CACHE_ENTRIES && size <= MAX_CACHE_BYTES) break;
+        this.replies.delete(k);
+        size -= x.size;
       }
-      this.replies.set(target, reply);
       return this.cached(request, reply);
     }
-    return this.reply(reply);
+    return this.reply(request, reply);
+  }
+
+  // Whether the request gets the same reply another time: the same tick with
+  // another random value, id and time. A reply that holds one of them, or
+  // what was made of it (a token), is for the one who asked. (A tick that
+  // changes nothing leaves the program as it was.)
+  sameAgain(http, r) {
+    const again = http(Date.now() + 86_400_000);
+    this.ol.rollback();
+    return again.ok && !again.dels.length && !again.adds.length &&
+      JSON.stringify([again.status, again.headers, again.body, again.sends, again.ports]) === JSON.stringify([r.status, r.headers, r.body, r.sends, r.ports]);
   }
 
   // A cached reply: the browser may keep it, and asks again (If-None-Match)
-  // each time; until the state changes the answer is 304.
+  // each time; until the state changes the answer is 304. A cache between
+  // keeps none: it does not know which headers the program reads.
   cached(request, reply) {
-    const headers = [...reply.headers, ["ETag", reply.etag], ["Cache-Control", "no-cache"]];
+    const headers = [...reply.headers.filter(([k]) => !["etag", "cache-control"].includes(k.toLowerCase())), ["ETag", reply.etag], ["Cache-Control", "private, no-cache"]];
     if (request.headers.get("If-None-Match") === reply.etag) return new Response(null, { status: 304, headers });
-    return this.reply({ ...reply, headers });
+    return this.reply(request, { ...reply, headers });
   }
 
-  reply({ status, headers, body }) {
+  reply(request, { status, headers, body }) {
     const h = new Headers();
     for (const [k, v] of headers) h.append(k, v);
-    return new Response(status === 303 || status === 304 ? null : body, { status, headers: h });
-  }
-
-  sameOrigin(request, url) {
-    const origin = request.headers.get("Origin");
-    if (!origin) return true; // non-browser client
-    return origin.toLowerCase() === url.origin.toLowerCase();
+    return new Response(bodyless(request, status) || status === 303 ? null : body, { status, headers: h });
   }
 
   socket(request, url) {
     // Enforce same-origin WebSocket upgrades to prevent CSWSH with CF_Authorization cookies.
-    if (!this.sameOrigin(request, url)) {
+    if (!sameOrigin(request, url)) {
       return new Response("forbidden (cross-origin WebSocket)\n", { status: 403 });
     }
     const [client, server] = Object.values(new WebSocketPair());
@@ -732,27 +789,33 @@ export class OLProgram {
     const bucket = this.env.BLOBS;
     if (!bucket || !Object.values(config.ports).includes("%blobs")) return new Response("this program keeps no files\n", { status: 404 });
     if (request.method !== "PUT" && request.method !== "POST") return new Response("PUT a file here\n", { status: 405 });
-    if (!this.sameOrigin(request, url)) return new Response("forbidden (cross-origin upload)\n", { status: 403 });
-    const cl = parseInt(request.headers.get("Content-Length") || "0", 10);
-    if (cl > MAX_BLOB_BYTES) return new Response("upload too large\n", { status: 413 });
+    if (!sameOrigin(request, url)) return new Response("forbidden (cross-origin upload)\n", { status: 403 });
     const user = request.headers.get("x-ol-user") || "";
     const ctype0 = request.headers.get("Content-Type") || "";
-    if (ctype0.startsWith("multipart/form-data")) {
-      const form = await request.formData();
-      const stored = [];
-      let total = 0;
-      for (const [, value] of form) {
-        if (!(value instanceof File) || value.size === 0 && value.name === "") continue;
-        if (stored.length >= MAX_BLOB_FILES) return new Response("too many files\n", { status: 413 });
-        if (value.size > MAX_BLOB_BYTES || total + value.size > MAX_BLOB_BYTES) return new Response("upload too large\n", { status: 413 });
-        total += value.size;
-        const bytes = await value.arrayBuffer();
-        const sha256 = hex(await crypto.subtle.digest("SHA-256", bytes));
-        const r = await this.storeBlob(bucket, value.name || "file", value.type || "application/octet-stream", user, bytes, bytes.byteLength, sha256);
-        stored.push(r);
+    const isForm = ctype0.toLowerCase().startsWith("multipart/form-data");
+    // read with a bound, whatever length it says or does not say it has; a
+    // form may have some more around its files
+    const max = MAX_BLOB_BYTES + (isForm ? 1 << 16 : 0), large = () => new Response("upload too large\n", { status: 413 });
+    if (parseInt(request.headers.get("Content-Length") || "0", 10) > max) return large();
+    const body = await readCapped(request, max + 1);
+    if (body.length > max) return large();
+    const refused = (r) => new Response(this.env.OL_SHOW_ERRORS === "1" ? `the program did not accept the file:\n${r.error}` : `the program did not accept the file (request ${r.rid} in the server's log)\n`, { status: 500 });
+    if (isForm) {
+      let files;
+      try {
+        files = [...await new Response(body, { headers: { "Content-Type": ctype0 } }).formData()].map(([, v]) => v);
+      } catch (e) {
+        return new Response("not a multipart form\n", { status: 400 });
       }
-      const failed = stored.filter((r) => r.error);
-      if (failed.length) return new Response(`the program did not accept ${failed.length} file(s):\n${failed[0].error}`, { status: 500 });
+      // all of them are looked at before any is stored
+      files = files.filter((v) => v instanceof File && !(v.size === 0 && v.name === ""));
+      if (files.length > MAX_BLOB_FILES) return new Response("too many files\n", { status: 413 });
+      if (files.reduce((n, f) => n + f.size, 0) > MAX_BLOB_BYTES) return large();
+      if (files.some((f) => f.name.length > MAX_BLOB_NAME)) return new Response("a file's name is too long\n", { status: 400 });
+      const stored = [];
+      for (const f of files) stored.push(await this.storeBlob(bucket, f.name || "file", f.type, user, await f.arrayBuffer()));
+      const failed = stored.find((r) => r.error);
+      if (failed) return refused(failed);
       // Restrict redirect to a safe same-origin relative path (prevents open redirect).
       let back = "./";
       const ref = request.headers.get("Referer");
@@ -772,44 +835,41 @@ export class OLProgram {
       catch (_) { return new Response("invalid blob filename encoding\n", { status: 400 }); }
     }
     const name = rawName || "file";
-    const ctype = ctype0 || "application/octet-stream";
-    const bytes = request.body ? await request.arrayBuffer() : new ArrayBuffer(0);
-    if (bytes.byteLength > MAX_BLOB_BYTES) return new Response("upload too large\n", { status: 413 });
-    const sha256 = hex(await crypto.subtle.digest("SHA-256", bytes));
-    const r = await this.storeBlob(bucket, name, ctype, user, bytes, bytes.byteLength, sha256);
-    if (r.error) return new Response(`the program did not accept the file:\n${r.error}`, { status: 500 });
+    if (name.length > MAX_BLOB_NAME) return new Response("the file's name is too long\n", { status: 400 });
+    const r = await this.storeBlob(bucket, name, ctype0, user, body);
+    if (r.error) return refused(r);
     return Response.json({ id: r.id, name, bytes: r.bytes, sha256: r.sha256 });
   }
 
   // stores one file under a fresh id and tells the program; a tick that fails
   // removes the file again
-  async storeBlob(bucket, name, ctype, user, body, size, sha256) {
-    const id = randomHex();
-    const put = await bucket.put(this.blobKey(id), body, { httpMetadata: { contentType: ctype }, customMetadata: { name, user } });
-    const bytes = size ?? put.size;
-    const digest = typeof sha256 === "string" ? sha256 : await sha256;
-    const r = this.apply(
-      this.ol.extern(Date.now(), encodeMessage("blob_stored", [id, user, name, ctype, BigInt(bytes), digest])),
-      `blob ${id} (${bytes} bytes)`);
-    if (!r.ok) {
-      await bucket.delete(this.blobKey(id));
-      return { id, error: r.error };
+  async storeBlob(bucket, name, type, user, body) {
+    const id = randomHex(), bytes = body.byteLength;
+    const ctype = /^[\x20-\x7e]{1,255}$/.test(type) ? type : "application/octet-stream";
+    const sha256 = hex(await crypto.subtle.digest("SHA-256", body));
+    await bucket.put(this.blobKey(id), body, { httpMetadata: { contentType: ctype }, customMetadata: { name, user } });
+    let r;
+    try {
+      r = this.apply(
+        this.ol.extern(Date.now(), encodeMessage("blob_stored", [id, user, name, ctype, BigInt(bytes), sha256])),
+        `blob ${id} (${bytes} bytes)`);
+    } finally {
+      if (!r || !r.ok) await bucket.delete(this.blobKey(id));
     }
-    return { id, bytes, sha256: digest };
+    return r.ok ? { id, bytes, sha256 } : { id, rid: r.rid, error: r.error };
   }
 
-  blobCommand(rid, name, text) {
+  blobCommand(r, name, text) {
     const [, fields] = decodeMessage(text);
     if (name === "blob_send") {
-      // answers the request whose tick this is (an HTTP tick: others are logged)
-      this.pending.set(rid, String(fields[0]));
+      r.blobSend = String(fields[0]); // answers the request whose tick this is, if it is one's
     } else if (name === "blob_delete") {
       const id = String(fields[0]);
       if (this.env.BLOBS) this.ctx.waitUntil(this.env.BLOBS.delete(this.blobKey(id)));
     }
   }
 
-  async blobReply(reply, id) {
+  async blobReply(request, reply, id) {
     const obj = this.env.BLOBS ? await this.env.BLOBS.get(this.blobKey(id)) : null;
     if (!obj) return new Response("no such file\n", { status: 404 });
     const h = new Headers();
@@ -819,14 +879,13 @@ export class OLProgram {
     const essence = ctype.split(";")[0].trim().toLowerCase();
     const safeInline = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "text/plain", "application/pdf"]);
     h.set("Content-Type", ctype);
-    h.set("X-Content-Type-Options", "nosniff");
     h.set("Content-Security-Policy", "sandbox; default-src 'none'");
     if (!safeInline.has(essence) && !h.has("Content-Disposition")) {
       h.set("Content-Disposition", "attachment");
     }
     h.set("Content-Length", String(obj.size));
     h.set("ETag", obj.httpEtag);
-    return new Response(obj.body, { status: reply.status, headers: h });
+    return new Response(bodyless(request, reply.status) ? null : obj.body, { status: reply.status, headers: h });
   }
 
   // ---------- the net port ----------
