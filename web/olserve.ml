@@ -1,7 +1,7 @@
 (* olserve.js: the verified core as a server, for hosts other than ol run.
 
-   `ol build cloudflare` compiles and proves a program and writes it as a
-   compiled server program (Olart.server). A host (runtime/cloudflare's
+   `ol-cloudflare` compiles and proves a program and writes it as a
+   compiled server program (Olart.server). A host (cloudflare/worker.js's
    Durable Object) loads it here and hands over each event; this runs the
    tick as ol run does (runtime/src/server.ml): the input facts from the raw
    event (Platform.inputs_of, with the JSON data of [to net] replies decoded

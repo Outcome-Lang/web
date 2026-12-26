@@ -1,0 +1,4 @@
+# The Workers tools/test.sh builds: name, program, ol-cloudflare's options.
+casefile examples/casefile/casefile.ol --instances
+todo examples/todo_live/todo_live.ol
+stream outcome-lang/examples/egress/stream.ol

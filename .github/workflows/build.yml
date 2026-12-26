@@ -1,0 +1,80 @@
+# Builds ol.js, olserve.js and ol-cloudflare against the pinned outcome-lang
+# (outcome-lang.pin) and runs the tests: the browser core's, the page
+# renderer's, and the Worker's, on Workers that ol-cloudflare wrote.
+#
+# While outcome-lang is private, the secret OUTCOME_LANG_BUILD_KEY has to hold
+# a deploy key that may read it (a repository secret here, the key's public
+# half a read-only deploy key there); without the secret it is fetched as
+# anyone can. A pull request from a fork gets no secrets, and so builds only
+# once outcome-lang is public.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: the pinned outcome-lang
+        id: pin
+        run: |
+          echo "commit=$(sed -n 's/^commit=//p' outcome-lang.pin)" >> "$GITHUB_OUTPUT"
+          echo "repository=$(sed -n 's#^repository=https://github.com/\(.*\)\.git$#\1#p' outcome-lang.pin)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.commit }}
+          ssh-key: ${{ secrets.OUTCOME_LANG_BUILD_KEY }}
+          persist-credentials: false
+          path: .outcome-lang-clone
+
+      - name: take what is needed of it
+        run: |
+          OUTCOME_LANG=.outcome-lang-clone tools/outcome-lang.sh
+          rm -rf .outcome-lang-clone
+
+      - name: the system's libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgmp-dev libsqlite3-dev pkg-config
+
+      - uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3.9.1
+        with:
+          ocaml-compiler: "5.3"
+
+      - run: opam install -y dune zarith sqlite3 digestif js_of_ocaml js_of_ocaml-compiler zarith_stubs_js
+
+      # the runner has several versions of node; the tests need 22.13 or later
+      - name: node
+        run: |
+          node=$(ls -d "$RUNNER_TOOL_CACHE"/node/2[24].*/x64/bin | sort -V | tail -1)
+          "$node/node" --version
+          echo "$node" >> "$GITHUB_PATH"
+
+      - name: build
+        run: opam exec -- tools/test.sh build
+
+      - name: tests
+        run: tools/test.sh run
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: outcome-lang-web
+          path: |
+            _build/default/web/olweb.bc.js
+            _build/default/web/olserve.bc.js
+            _build/default/web/ol_dom.js
+            _build/default/cloudflare/ol_cloudflare.exe

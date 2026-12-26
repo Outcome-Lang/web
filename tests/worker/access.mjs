@@ -1,8 +1,8 @@
 // The Worker's Cloudflare Access check, through its real fetch handler:
 //
-//   node runtime/cloudflare/access_test.mjs DEPLOY_DIR
+//   node tests/worker/access.mjs DEPLOY_DIR
 //
-// DEPLOY_DIR is an output of `ol build cloudflare`. The team's published keys
+// DEPLOY_DIR is an output of ol-cloudflare. The team's published keys
 // are served by a patched fetch, tokens are signed here, and a fake Durable
 // Object namespace reports the headers the program would see. Every case
 // prints its status and what reached the object; the script exits 1 if any
@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 
 const dir = process.argv[2];
-if (!dir) { console.error("usage: node access_test.mjs DEPLOY_DIR"); process.exit(2); }
+if (!dir) { console.error("usage: node access.mjs DEPLOY_DIR"); process.exit(2); }
 const worker = (await import(pathToFileURL(resolve(dir, "worker.js")).href)).default;
 
 const team = "team.example.cloudflareaccess.com", aud = "aud-123";
@@ -36,7 +36,7 @@ globalThis.fetch = async (url, opts) => {
 let seen = null;
 const env = {
   ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: aud,
-  OL: { idFromName: (n) => n, get: (n) => ({ fetch: async (req) => { seen = { name: n, user: req.headers.get("x-ol-user") }; return new Response("ok"); } }) },
+  OL: { idFromName: (n) => n, get: (n) => ({ fetch: async (r, i) => { const req = r instanceof Request ? r : new Request(r, i); seen = { name: n, user: req.headers.get("x-ol-user") }; return new Response("ok"); } }) },
 };
 const now = Math.floor(Date.now() / 1000);
 const good = { aud, iss: `https://${team}`, exp: now + 600, email: "andrew@example.org" };

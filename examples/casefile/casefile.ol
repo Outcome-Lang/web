@@ -11,7 +11,7 @@
 // findings for human review. The egress contract names what may leave, and an
 // invariant proves that no line from a sensitive file is ever sent.
 //
-//   ol gen cloudflare examples/casefile/casefile.ol deploy/ --instances
+//   ol-cloudflare examples/casefile/casefile.ol deploy/ --instances
 
 input  request(rid: int, method: str, path: str) {
   answers rid by response(rid) || redirect(rid).
@@ -36,10 +36,10 @@ to net classify(id: int, file: str, text: str)
   id from request.rid
   file from form.value[key = "file"]
   text from form.value[key = "text"]
-  when blob_stored, form[key = "file"], form[key = "id"], form[key = "n"], form[key = "text"], header,
+  when blob_stored, form[key = "file"], form[key = "id"], form[key = "n"], form[key = "text"], header[name = "x-ol-user"],
     request[path = "/classify"], request[path = "/mark"], request[path = "/ocr"], blob_stored.id,
     form.value[key = "file"], form.value[key = "id"], form.value[key = "n"], form.value[key = "text"],
-    header.name, header.value, request.method[path = "/classify"], request.method[path = "/mark"],
+    header.value[name = "x-ol-user"], request.method[path = "/classify"], request.method[path = "/mark"],
     request.method[path = "/ocr"], "POST", "x-ol-user"
   reply json(findings: list<(str, int)> from result.findings[] (category, line)).
 

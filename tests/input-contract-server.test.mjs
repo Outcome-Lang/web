@@ -1,12 +1,12 @@
-// Build web/olserve.bc.js and @test/browser_load/fixtures first.
+// tools/test.sh builds olserve.js and the programs (tests/browser_load).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 const require = createRequire(import.meta.url);
-const {OLServer} = require(resolve(process.env.OL_SERVE_JS || 'runtime/_build/default/web/olserve.bc.js'));
-const fixtures = resolve(process.env.OL_BROWSER_FIXTURES || 'runtime/_build/default/test/browser_load');
+const {OLServer} = require(resolve(process.env.OL_SERVE_JS || 'dist/test/olserve.bc.js'));
+const fixtures = resolve(process.env.OL_BROWSER_FIXTURES || 'dist/test/fixtures');
 
 test('server checks the whole event before evaluating any rule, including messages', () => {
   let evaluated = 0;

@@ -1,5 +1,5 @@
 // OL on Cloudflare: a Worker and Durable Objects serve a program that
-// `ol build cloudflare` compiled and proved.
+// `ol-cloudflare` compiled and proved.
 //
 // - A Durable Object (OLProgram) is the server: it holds the program's
 //   state (its SQLite storage, one row per fact), runs every tick on
@@ -30,7 +30,7 @@
 //   "%access" tells a program who opened a WebSocket: ws_user(rid, conn,
 //   user), right after ws_open.
 //
-// Written by `ol build cloudflare`; the files it imports are written next to
+// Written by `ol-cloudflare`; the files it imports are written next to
 // it. See docs/language.md, "Hosting on Cloudflare".
 
 import { pbkdf2Sync } from "node:crypto";

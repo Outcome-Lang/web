@@ -1,5 +1,5 @@
-// Build runtime/web/olweb.bc.js and @test/browser_load/fixtures first.
-// OL_WEB_JS and OL_BROWSER_FIXTURES can point to an isolated dune build.
+// tools/test.sh builds ol.js and the programs (tests/browser_load);
+// OL_WEB_JS and OL_BROWSER_FIXTURES can point to another build.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -7,8 +7,8 @@ import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 
 const require = createRequire(import.meta.url);
-const {OL} = require(resolve(process.env.OL_WEB_JS || 'runtime/_build/default/web/olweb.bc.js'));
-const fixtures = resolve(process.env.OL_BROWSER_FIXTURES || 'runtime/_build/default/test/browser_load');
+const {OL} = require(resolve(process.env.OL_WEB_JS || 'dist/test/olweb.bc.js'));
+const fixtures = resolve(process.env.OL_BROWSER_FIXTURES || 'dist/test/fixtures');
 
 function load(name, mode) {
   const text = readFileSync(resolve(fixtures, name + '.olc'), 'utf8');

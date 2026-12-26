@@ -1,8 +1,8 @@
 // The Worker's net port and a streamed reply, through its real Durable
 // Object class:
 //
-//   ol build cloudflare examples/egress/stream.ol DEPLOY_DIR
-//   node runtime/cloudflare/net_stream_test.mjs DEPLOY_DIR
+//   ol-cloudflare outcome-lang/examples/egress/stream.ol DEPLOY_DIR
+//   node tests/worker/net_stream.mjs DEPLOY_DIR
 //
 // The object runs on a storage and a fetch that this script provides. The
 // service is a body that is only produced as it is read, so the script can
@@ -16,7 +16,7 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 
 const dir = process.argv[2];
-if (!dir) { console.error("usage: node net_stream_test.mjs DEPLOY_DIR"); process.exit(2); }
+if (!dir) { console.error("usage: node net_stream.mjs DEPLOY_DIR"); process.exit(2); }
 const { OLProgram } = await import(pathToFileURL(resolve(dir, "worker.js")).href);
 
 let failed = false;

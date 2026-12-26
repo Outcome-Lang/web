@@ -1,9 +1,9 @@
-(* ol build cloudflare FILE OUT: a program, compiled and proved here, as a
-   Cloudflare Worker with one Durable Object (runtime/cloudflare/worker.js).
+(* ol-cloudflare FILE OUT: a program, compiled and proved here, as a
+   Cloudflare Worker with one Durable Object (worker.js).
    OUT gets:
 
      worker.js     the Worker and the Durable Object (OLProgram)
-     olserve.js    the verified core as a server (runtime/web/olserve.ml)
+     olserve.js    the verified core as a server (web/olserve.ml)
      ol-files.js   the compiled server program, the static files (ol.js,
                    ol-dom.js, the compiled client, its widgets) and settings
      wrangler.toml written only if OUT has none: the Durable Object, its
@@ -136,7 +136,7 @@ let build ~file ~out ~cache_gets ~instances ~static (p : Elab.program) (client :
   (* build: names this version of the program in the ETags of cached replies *)
   write (Filename.concat out "ol-files.js")
     (Printf.sprintf
-       "// Written by `ol build cloudflare %s`: do not edit.\n\
+       "// Written by `ol-cloudflare %s`: do not edit.\n\
         export const server = %s;\n\
         export const files = {\n%s\n};\n\
         export const config = { cacheGets: %b, build: %s, instances: %b, clock: %b, ports: {%s} };\n"
@@ -151,7 +151,7 @@ let build ~file ~out ~cache_gets ~instances ~static (p : Elab.program) (client :
   if wrote_toml then
     write toml
       (Printf.sprintf
-         "# Written once by `ol build cloudflare`; yours to change (it is not rewritten).\n\
+         "# Written once by `ol-cloudflare`; yours to change (it is not rewritten).\n\
           name = %S\n\
           main = \"worker.js\"\n\
           compatibility_date = \"2025-09-01\"\n\

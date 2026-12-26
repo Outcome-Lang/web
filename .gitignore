@@ -19,3 +19,7 @@ __pycache__/
 *.sqlite-wal
 *.sqlite-shm
 dist/
+
+# the pinned outcome-lang (tools/outcome-lang.sh)
+outcome-lang/
+outcome-lang.new/

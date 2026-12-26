@@ -1,0 +1,9 @@
+; ./outcome-lang is the pinned outcome-lang (outcome-lang.pin; tools/outcome-lang.sh
+; puts it there). Only the libraries this repository links, and the playground
+; its browser tests load, are built from it.
+(vendored_dirs outcome-lang)
+
+(subdir outcome-lang (dirs runtime))
+
+(subdir outcome-lang/runtime
+ (dirs artifact budget codec core crypto girhook lang play ports proof_hints src))

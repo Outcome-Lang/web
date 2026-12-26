@@ -1,11 +1,11 @@
-// Build with docs/build.sh, then: node --test docs/browser-keys.test.mjs
-// OL_PLAY_JS can name a freshly built compiler for an isolated build directory.
+// tools/test.sh builds the playground (outcome-lang's compiler and core in one
+// script); OL_PLAY_JS can name another build of it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 const require = createRequire(import.meta.url);
-const {OLPlay} = require(process.env.OL_PLAY_JS ? resolve(process.env.OL_PLAY_JS) : './play/olplay.bc.js');
+const {OLPlay} = require(resolve(process.env.OL_PLAY_JS || 'dist/test/olplay.bc.js'));
 
 const counter = `
 state count(n: int) { key (). init (0). keep. always n >= 0. }

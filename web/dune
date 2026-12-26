@@ -12,7 +12,7 @@
   (flags (--opt 3))))
 
 ; olserve.js: the verified core as a server, for hosts other than ol run
-; (the Durable Object of runtime/cloudflare)
+; (the Durable Object of cloudflare/worker.js)
 (executable
  (name olserve)
  (optional)
@@ -40,14 +40,14 @@
 
 (install
  (section share)
- (package outcome-lang)
+ (package outcome-lang-web)
  (files
   (ol_dom.js as web/ol_dom.js)))
 
 (install
  (enabled_if (<> %{env:OL_NO_WEB=0} 1))
  (section share)
- (package outcome-lang)
+ (package outcome-lang-web)
  (files
   (olweb.bc.js as web/olweb.bc.js)
   (olserve.bc.js as web/olserve.bc.js)))
@@ -55,6 +55,6 @@
 (install
  (enabled_if (and (<> %{env:OL_NO_WEB=0} 1) (<> %{system} mingw64) (<> %{system} mingw) (<> %{system} win64) (<> %{system} win32)))
  (section share)
- (package outcome-lang)
+ (package outcome-lang-web)
  (files
   (olweb.bc.js.gz as web/olweb.bc.js.gz)))

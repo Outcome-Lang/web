@@ -1,10 +1,10 @@
-// Build play/olplay.bc.js, or set OL_PLAY_JS to the built browser compiler.
+// tools/test.sh builds the playground; OL_PLAY_JS can name another build of it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 const require = createRequire(import.meta.url);
-const {OLPlay} = require(resolve(process.env.OL_PLAY_JS || 'docs/play/olplay.bc.js'));
+const {OLPlay} = require(resolve(process.env.OL_PLAY_JS || 'dist/test/olplay.bc.js'));
 const forms = [
   'input num(rid: int, n: int)\nchecked num(n) => n > 0 && n < 100.',
   'input num(rid: int, n: int)\nchecked num(_, n) => n > 0 && n < 100.',
