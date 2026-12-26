@@ -271,9 +271,10 @@ let make ?(first_rid = 0) ?(input_keys = []) ?plan (a : Olart.t) =
     let sync =
       List.find_map
         (fun (r, ts, s) ->
-          match C.decode [ (C.add_name r, ts); (C.del_name r, ts) ] text with
+          match Ol_wire.decode [ (C.add_name r, ts); (C.del_name r, ts) ] text with
           | Some (n, vs) ->
-              s := C.apply_set r ts !s text;
+              (* [Replica.apply_set], on the message as it was just read *)
+              s := (if n = C.add_name r then C.FactSet.add else C.FactSet.remove) (r, vs) !s;
               copied := None;
               Some (synced r (if n = C.add_name r then "add" else "del") vs)
           | None -> None)
@@ -285,7 +286,7 @@ let make ?(first_rid = 0) ?(input_keys = []) ?plan (a : Olart.t) =
         let r = next_rid () in
         (* the page's inputs of this moment (its clock, storage) come along *)
         let env = tick_fact r @ (match Js.Optdef.to_option given with Some g -> inputs_of r g | None -> []) in
-        match C.decode a.Olart.msgs_in text with
+        match Ol_wire.decode a.Olart.msgs_in text with
         | Some (name, vs) -> run ((Olart.intern name, r :: vs) :: env)
         | None -> run env)
   in

@@ -1,0 +1,3 @@
+(library
+ (name ol_wire)
+ (libraries oc_core olart zarith))

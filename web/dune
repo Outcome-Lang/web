@@ -3,7 +3,7 @@
  (optional)
  (modules olweb)
  (modes js)
- (libraries olart oc_core olcrypto zarith js_of_ocaml zarith_stubs_js digestif.ocaml)
+ (libraries ol_wire olart oc_core olcrypto zarith js_of_ocaml zarith_stubs_js digestif.ocaml)
  ; always minified, without debug info or source maps (the dev profile's
  ; defaults make ol.js 13 times larger); unused core functions are dropped
  (js_of_ocaml
@@ -18,7 +18,7 @@
  (optional)
  (modules olserve)
  (modes js)
- (libraries olart oc_core olcrypto zarith js_of_ocaml zarith_stubs_js digestif.ocaml)
+ (libraries ol_wire olart oc_core olcrypto zarith js_of_ocaml zarith_stubs_js digestif.ocaml)
  (js_of_ocaml
   (compilation_mode whole_program)
   (sourcemap no)

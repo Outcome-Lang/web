@@ -1,0 +1,3 @@
+(test
+ (name wire_checks)
+ (libraries ol_wire oc_core zarith digestif.c))

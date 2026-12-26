@@ -40,6 +40,11 @@ from server arrived(value: int).
 state received(value: int) { key (). init (0). keep. }
 upsert received(value) :- arrived(_, value).
 |};
+  emit "words" {|
+from server said(text: str).
+state last(text: str) { key (). keep. }
+upsert last(text) :- said(_, text).
+|};
   emit ~checked:true "checked" {|
 input num(rid:int, n:int) { checked n > 0 && n < 100. }
 state accepted(n:int) { key n. keep. }

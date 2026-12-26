@@ -12,13 +12,16 @@ what=${1:-all}
 
 if [ "$what" != run ]; then
   OL_PLAYGROUND=1 tools/build.sh web/olweb.bc.js web/olserve.bc.js web/ol_dom.js cloudflare/ol_cloudflare.exe \
-    tests/browser_load/emit_browser_fixtures.exe outcome-lang/runtime/play/olplay.bc.js
+    tests/browser_load/emit_browser_fixtures.exe outcome-lang/runtime/play/olplay.bc.js \
+    @tests/wire/runtest
   b=$PWD/_build/default
   rm -rf dist/test
   mkdir -p dist/test/fixtures dist/test/workers
   cp "$b/web/olweb.bc.js" "$b/web/olserve.bc.js" "$b/outcome-lang/runtime/play/olplay.bc.js" dist/test/
   (cd dist/test/fixtures && "$b/tests/browser_load/emit_browser_fixtures.exe")
   # each Worker the tests run: its name, the program, ol-cloudflare's options
+  # (tests/worker/programs/net.ol has a contract the Worker is to refuse)
+  export OL_NET_ALLOW_HTTP_SECRETS=processor.internal,plain.example:8080
   while read -r name program options; do
     case $name in ''|'#'*) continue ;; esac
     # shellcheck disable=SC2086
