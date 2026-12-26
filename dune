@@ -6,4 +6,4 @@
 (subdir outcome-lang (dirs runtime))
 
 (subdir outcome-lang/runtime
- (dirs artifact budget codec core crypto girhook lang play ports proof_hints src))
+ (dirs artifact budget codec core crypto girhook lang lia_solver play ports proof_hints src))
