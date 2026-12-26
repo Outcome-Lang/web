@@ -15,7 +15,7 @@
 // this page with other query parameters or to a sibling instance's page, see
 // inPage below, else by the browser), and a form's submission into
 // submitted(kind, key) plus field(name, value) for each named field. A form with data-native is
-// left to the browser (a plain upload).
+// left to the browser (a plain upload; not in a native host, whose window stays on its page).
 // An element drawn with autofocus takes the focus when it appears.
 //
 // Text fields, keys and files, for editors:
@@ -52,7 +52,8 @@
 //
 // Trusted, like the server's HTTP code, and kept small: it holds no
 // application logic. Text is always text (it never parses HTML); it refuses
-// event-handler attributes, javascript: URLs and script-like elements; and it
+// event-handler attributes, script-like elements and every URL that is not
+// http(s), mailto or a path (data: only as the picture of an <img>); and it
 // leaves out any element whose parents do not lead to the root. In a sandbox
 // (ol run --sandbox, which sets OL_SANDBOX), a URL may only lead back to the
 // server: the page then cannot send what it shows anywhere else.
@@ -61,7 +62,19 @@
   // attributes the browser reads by presence: a "false" value removes them
   const BOOL_ATTRS = new Set(["disabled", "open", "autofocus", "required", "multiple", "readonly", "hidden", "autoplay", "controls", "loop", "muted", "novalidate", "default"]);
   const ROOT = "root";
+  const app = document.getElementById("app");
+  const ident = (kind, key) => kind + "\u0000" + key;
+  let prog = null;
+  let ws = null;
+
+  // ---- what a page may hold, and where it may go ----
+  // The same text in every copy of this file (outcome-lang-web's
+  // web/ol-dom.js, outcome-lang's docs/assets/ol-dom.js), down to the line
+  // that ends it: a test in each repository fails when its copy changes, and
+  // says to change the other.
   const BLOCKED = new Set(["script", "object", "embed", "base", "frame", "frameset", "style", "link", "meta"]);
+  const SANDBOX = typeof OL_SANDBOX !== "undefined" && OL_SANDBOX === true;
+  const HOST = typeof window.olhost === "object" && window.olhost ? window.olhost : null;
   // An iframe shows a web page (http or https, or a path on this server;
   // never srcdoc), always
   // sandboxed by this file with FRAME_SANDBOX (the program cannot set it); a
@@ -72,12 +85,6 @@
   const FRAME_SANDBOX = "allow-scripts allow-forms allow-popups allow-modals allow-downloads";
   const URL_ATTRS = new Set(["href", "src", "action", "formaction", "xlink:href", "srcdoc", "srcset", "imagesrcset",
     "poster", "ping", "background", "cite", "data", "codebase", "manifest", "longdesc", "usemap"]);
-  const SANDBOX = typeof OL_SANDBOX !== "undefined" && OL_SANDBOX === true;
-  const HOST = typeof window.olhost === "object" && window.olhost ? window.olhost : null;
-  const app = document.getElementById("app");
-  const ident = (kind, key) => kind + "\u0000" + key;
-  let prog = null;
-  let ws = null;
 
   // Strip C0 control chars and ASCII spaces as WHATWG URL parsers do before
   // checking URL schemes.
@@ -92,10 +99,23 @@
     return !/^[a-z][a-z0-9+.-]*:/i.test(u) && !/^[\\/][\\/]/.test(u);
   }
 
+  // another site is named with its scheme: //host is refused
   function safeUrl(value) {
     const u = cleanUrl(value);
     if (localUrl(u)) return true;
     return /^(https?|mailto):/i.test(u);
+  }
+
+  // the URLs of an attribute: srcset has several, each before its size, and so has ping
+  function urlsOf(name, value) {
+    if (name === "srcset" || name === "imagesrcset") return value.split(",").map(s => s.trim().split(/\s/)[0]);
+    return name === "ping" ? value.trim().split(/\s+/) : [value];
+  }
+
+  // a picture as a data: URL (what file(...) gives the program), for an <img>
+  // only: there even an SVG runs no script and loads nothing
+  function dataImage(name, value, tag) {
+    return tag === "img" && name === "src" && /^data:image\/[a-z0-9.+-]+[;,]/i.test(cleanUrl(value.slice(0, 200)));
   }
 
   function safeStyle(value) {
@@ -109,11 +129,26 @@
     if (tag === "iframe" && (n === "srcdoc" || n === "sandbox" || n === "allow" || (n === "src" && !/^https?:\/\//i.test(cleanUrl(value)) && !localUrl(value))))
       return false;
     if (n.startsWith("on") || n === "srcdoc" || (n === "style" && !safeStyle(value))) return false;
-    if (URL_ATTRS.has(n) && !safeUrl(value)) return false;
-    if (SANDBOX && URL_ATTRS.has(n) && (n === "srcdoc" || n === "srcset" || n === "imagesrcset" || n === "ping" || !localUrl(value)))
-      return false;
+    if (URL_ATTRS.has(n) && !dataImage(n, value, tag)) {
+      if (!urlsOf(n, value).every(safeUrl)) return false;
+      if (SANDBOX && (n === "srcset" || n === "imagesrcset" || n === "ping" || !localUrl(value))) return false;
+    }
     return /^[a-z][a-z0-9_:.-]*$/i.test(name);
   }
+
+  // The page of a native host's window (HOST) is the app: no form and no link
+  // takes the window elsewhere, but for a link to a place in the page itself.
+  // (The host may refuse such a move too, and open web links in a browser;
+  // this holds whatever it does.)
+  const browserSubmits = form => !HOST && form.hasAttribute("data-native");
+  function keepPage(e) {
+    const path = e.composedPath ? e.composedPath() : [e.target];
+    const link = path.find(n => n && n.hasAttribute && /^(a|area)$/i.test(n.tagName) && (n.hasAttribute("href") || n.hasAttribute("xlink:href")));
+    if (!link) return;
+    const inPage = cleanUrl(link.getAttribute("href") || "")[0] === "#" && !(link.target && link.target !== "_self");
+    if (!inPage || e.type !== "click") e.preventDefault();
+  }
+  // ---- the end of what every copy has ----
 
   // A renderer keeps the elements drawn under one root: the page's (#app),
   // or an element another program draws into (a desktop host's terminals:
@@ -430,6 +465,7 @@
     if (fs.length) { e.preventDefault(); sendFiles(el, fs); }
   });
 
+  if (HOST) for (const type of ["click", "auxclick"]) app.addEventListener(type, keepPage, true);
   app.addEventListener("click", e => {
     const t = e.target.closest("button, a, input[type=checkbox], input[type=radio], [data-click]");
     if (!t || !t._ol || !app.contains(t)) return;
@@ -457,7 +493,7 @@
   }, true);
   app.addEventListener("submit", e => {
     const f = e.target;
-    if (f.hasAttribute("data-native")) return; // the browser submits it (a file upload to the server's blobs port)
+    if (browserSubmits(f)) return; // a file upload to the server's blobs port
     e.preventDefault();
     if (!f._ol) return;
     const fields = [], named = new Set(); // the first value of each name, as for a server's form
