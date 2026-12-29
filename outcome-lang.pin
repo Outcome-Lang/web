@@ -5,5 +5,5 @@
 # built from there. To move to a newer one: change the commit, run
 # tools/test.sh, and commit the two together. A commit has to be pushed to the
 # repository before CI can fetch it.
-repository=https://github.com/the-rooster/outcome-lang.git
+repository=https://github.com/Outcome-Lang/outcome-lang.git
 commit=d47ea814f6d3fc045ac34b280c8642010985646c
