@@ -1,6 +1,6 @@
 # outcome-lang-web
 
-[Outcome Lang](https://github.com/the-rooster/outcome-lang) in the browser and on Cloudflare: the browser client (`ol.js`, the page renderer `ol-dom.js`), the verified core as a JavaScript server (`olserve.js`), and `ol-cloudflare`, which compiles and proves a program and writes it as a Cloudflare Worker with Durable Objects.
+[Outcome Lang](https://github.com/Outcome-Lang/outcome-lang) in the browser and on Cloudflare: the browser client (`ol.js`, the page renderer `ol-dom.js`), the verified core as a JavaScript server (`olserve.js`), and `ol-cloudflare`, which compiles and proves a program and writes it as a Cloudflare Worker with Durable Objects.
 
 *(The interactive documentation playground, `runtime/play/`, stays in `outcome-lang`.)*
 
